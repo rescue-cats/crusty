@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RUST_VERSION=1.85-alpine3.21
+ARG RUST_VERSION=1.88-alpine3.22
 
 # ------------------------------------------------------------------------------
 # Base Rust musl toolchain
@@ -54,13 +54,14 @@ RUN set -eu; \
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace
+    cargo build --release --workspace
 
 # ------------------------------------------------------------------------------
 # Source stage (shared by test, e2e, and builder)
 # ------------------------------------------------------------------------------
 FROM deps AS source
 COPY crates ./crates
+RUN find crates -name '*.rs' -exec touch {} +
 COPY scripts ./scripts
 COPY deny.toml ./deny.toml
 
@@ -85,7 +86,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # E2E Test Runner stage (runs against external/Dockerized Ergo IRCd)
 # ------------------------------------------------------------------------------
 FROM source AS e2e
-ENTRYPOINT ["sh", "-c", "cargo test --release --workspace -- --ignored"]
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    set -eu; \
+    rm -f /app/target/release/deps/*e2e*; \
+    cargo test --release --workspace --no-run; \
+    mkdir -p /e2e-tests; \
+    find /app/target/release/deps -maxdepth 1 -type f -perm -111 -name '*e2e*' -exec cp {} /e2e-tests/ \;
+ENTRYPOINT ["sh", "-c", "set -eu; for bin in /e2e-tests/*; do [ -x \"$bin\" ] && \"$bin\" --ignored --nocapture; done"]
 
 # ------------------------------------------------------------------------------
 # Release Builder stage (static musl binaries, release-only)
@@ -95,10 +104,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
     set -eu; \
-    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace --bins; \
+    HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"; \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace --bins --target "${HOST_TRIPLE}"; \
     mkdir -p /out; \
-    cp /app/target/release/crustyd /out/crustyd; \
-    cp /app/target/release/crusty /out/crusty
+    cp "/app/target/${HOST_TRIPLE}/release/crustyd" /out/crustyd; \
+    cp "/app/target/${HOST_TRIPLE}/release/crusty" /out/crusty
 
 # ------------------------------------------------------------------------------
 # Release Artifacts stage (for `docker build --target artifacts --output ...`)
