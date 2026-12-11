@@ -9,11 +9,12 @@ use crusty_core::{
 };
 use crusty_daemon::{DaemonOptions, DaemonRuntime, StreamConnector, XdgPaths};
 use crusty_ipc::{
-    connect_tls, connect_unix, error_code, methods, DaemonReloadResult, DaemonStatusResult,
-    EventEnvelope, HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams,
-    HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent, IpcTlsClientConfig,
-    IpcTlsVerifyMode, MessageSendParams, NetworkListResult, RpcRequest, RpcResponse,
-    SessionHelloParams, SessionHelloResult, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
+    connect_tls, connect_unix, error_code, methods, ChannelNamesParams, ChannelNamesResult,
+    DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
+    HistoryMarkReadParams, HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent,
+    IpcTlsClientConfig, IpcTlsVerifyMode, MessageSendParams, NetworkListResult, RpcRequest,
+    RpcResponse, SessionHelloParams, SessionHelloResult, SubscriptionFilter, WireFrame,
+    PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{split, AsyncRead, AsyncWrite, DuplexStream};
@@ -235,6 +236,31 @@ highlights = ["urgent"]
             .await
             .unwrap();
 
+        // Expect automatic NAMES #bots on self-JOIN and respond with 353 + 366
+        let names_msg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for automatic NAMES")
+            .unwrap()
+            .unwrap();
+        assert_eq!(names_msg.command, "NAMES");
+        assert_eq!(names_msg.params[0], "#bots");
+        writer
+            .write_message(
+                &":mock.ircd 353 crusty_bot = #bots :@alice +bob crusty_bot"
+                    .parse::<Message>()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        writer
+            .write_message(
+                &":mock.ircd 366 crusty_bot #bots :End of /NAMES list."
+                    .parse::<Message>()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
         // Wait briefly for bot IPC client to subscribe, then send a highlighted message & bot trigger
         tokio::time::sleep(Duration::from_millis(120)).await;
         writer
@@ -381,6 +407,28 @@ highlights = ["urgent"]
     let searched: HistorySearchResult =
         serde_json::from_value(search_resp.result.unwrap()).unwrap();
     assert_eq!(searched.messages.len(), 1);
+
+    // Verify channel.names reflects the 353/366 reply triggered by auto-NAMES on JOIN
+    let names_resp = send_rpc(
+        &mut bot,
+        5,
+        methods::CHANNEL_NAMES,
+        &ChannelNamesParams {
+            network: "mocknet".into(),
+            channel: "#bots".into(),
+        },
+    )
+    .await;
+    let names: ChannelNamesResult = serde_json::from_value(names_resp.result.unwrap()).unwrap();
+    assert_eq!(names.members.len(), 3);
+    assert!(names
+        .members
+        .iter()
+        .any(|m| m.nick == "alice" && m.prefixes == vec!['@']));
+    assert!(names
+        .members
+        .iter()
+        .any(|m| m.nick == "bob" && m.prefixes == vec!['+']));
 
     // Shutdown daemon cleanly via RPC
     let sd_resp = send_rpc(

@@ -598,6 +598,16 @@ async fn run_network_supervisor(
                                         priority: Priority::Interactive,
                                     });
                                 }
+                            } else if let CoreEvent::ChannelJoined {
+                                ref channel,
+                                is_self: true,
+                                ..
+                            } = ev
+                            {
+                                let _ = sess_cmd_tx.try_send(SessionCommand::Send {
+                                    message: Message::new("NAMES", vec![channel.clone()]),
+                                    priority: Priority::Interactive,
+                                });
                             }
                             handle_core_event(
                                 &net_name,
@@ -1165,6 +1175,36 @@ async fn handle_core_event(
                 target,
                 last_read_ts_ms: ts_ms,
                 last_read_msg_id: None,
+            });
+        }
+        CoreEvent::ChannelNamesUpdated { channel, members } => {
+            let dto_members: Vec<ChannelMemberDto> = members
+                .into_iter()
+                .map(|m| ChannelMemberDto {
+                    nick: m.nick,
+                    prefixes: m.prefixes,
+                    account: m.account,
+                    away: m.away,
+                })
+                .collect();
+            {
+                let mut snap = snapshot.write().await;
+                let key = channel.to_ascii_lowercase();
+                let ch = snap.channels.entry(key).or_insert_with(|| ChannelSnapshot {
+                    name: channel.clone(),
+                    topic: None,
+                    modes: BTreeSet::new(),
+                    members: BTreeMap::new(),
+                });
+                ch.members.clear();
+                for m in &dto_members {
+                    ch.members.insert(m.nick.to_ascii_lowercase(), m.clone());
+                }
+            }
+            event_bus.publish(IpcEvent::ChannelNamesUpdated {
+                network: net_name.to_string(),
+                channel,
+                members: dto_members,
             });
         }
         CoreEvent::MemberUpdated { channel, nick } => {
