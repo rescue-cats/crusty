@@ -1,0 +1,559 @@
+use std::collections::BTreeMap;
+
+use crusty_ipc::{
+    methods, ChannelJoinParams, ChannelModeParams, ChannelPartParams, ChannelTopicParams,
+    HistorySearchParams, MessageActionParams, MessageNoticeParams, MessageRawParams,
+    MessageSendParams, NetworkConnectParams, NetworkDisconnectParams, NickAwayParams,
+    NickChangeParams, NickWhoisParams,
+};
+use serde_json::Value;
+
+use crate::error::TuiError;
+use crate::state::AppState;
+
+/// Result of parsing a user input line (either a chat message or a `/command`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// Send a JSON-RPC request (`method`, `params`) to `crustyd`.
+    Rpc { method: String, params: Value },
+    /// Open/switch to a local query buffer (e.g. `/query alice`).
+    OpenQuery { network: String, target: String },
+    /// Clear the active buffer's in-memory scrollback (`/clear`).
+    ClearBuffer,
+    /// Detach TUI from `crustyd` (`/detach`).
+    Detach,
+    /// Quit TUI (`/quit`; shuts down ephemeral `crustyd`).
+    Quit,
+    /// Execute a history search and render results in the active buffer.
+    Search(HistorySearchParams),
+}
+
+/// Metadata entry for a registered slash command (ADR-0001 extension point).
+#[derive(Debug, Clone)]
+pub struct CommandSpec {
+    pub name: String,
+    pub usage: String,
+    pub description: String,
+}
+
+/// Dynamic slash command registry per `docs/tui.md` & ADR-0001.
+#[derive(Debug, Clone)]
+pub struct CommandRegistry {
+    specs: BTreeMap<String, CommandSpec>,
+}
+
+impl CommandRegistry {
+    /// Creates the default registry containing all 20 core slash commands from `docs/tui.md`.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        let mut reg = Self {
+            specs: BTreeMap::new(),
+        };
+        let builtins = [
+            ("join", "/join <#channel> [key]", "Join a channel"),
+            ("part", "/part [#channel] [reason]", "Leave a channel"),
+            (
+                "msg",
+                "/msg <target> <text>",
+                "Send a private or channel message",
+            ),
+            ("query", "/query <nick>", "Open a direct message buffer"),
+            ("me", "/me <action>", "Send a CTCP ACTION message"),
+            ("notice", "/notice <target> <text>", "Send a NOTICE message"),
+            ("nick", "/nick <new_nick>", "Change your nickname"),
+            ("topic", "/topic [new_topic]", "View or set channel topic"),
+            ("whois", "/whois <nick>", "Query WHOIS for a nickname"),
+            ("away", "/away [message]", "Set or clear away status"),
+            ("mode", "/mode <modes...>", "Set channel modes"),
+            (
+                "kick",
+                "/kick <nick> [reason]",
+                "Kick a user from the active channel",
+            ),
+            ("ban", "/ban <mask>", "Ban a hostmask in the active channel"),
+            ("raw", "/raw <irc_line>", "Send a raw IRC line"),
+            (
+                "connect",
+                "/connect [network]",
+                "Connect a configured network",
+            ),
+            (
+                "disconnect",
+                "/disconnect [network] [reason]",
+                "Disconnect a network",
+            ),
+            (
+                "search",
+                "/search <query>",
+                "Full-text search message history",
+            ),
+            ("clear", "/clear", "Clear active buffer scrollback"),
+            (
+                "detach",
+                "/detach",
+                "Detach from crustyd without stopping it",
+            ),
+            ("quit", "/quit", "Quit crusty"),
+        ];
+        for (name, usage, description) in builtins {
+            reg.register(CommandSpec {
+                name: name.into(),
+                usage: usage.into(),
+                description: description.into(),
+            });
+        }
+        reg
+    }
+
+    pub fn register(&mut self, spec: CommandSpec) {
+        self.specs.insert(spec.name.to_ascii_lowercase(), spec);
+    }
+
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.specs.keys().map(String::as_str).collect()
+    }
+
+    /// Parses a submitted input line in the context of the current `AppState`.
+    pub fn parse_input(&self, line: &str, state: &AppState) -> Result<CommandOutcome, TuiError> {
+        if !line.starts_with('/') {
+            let (network, target) = require_chat_target(state)?;
+            return Ok(CommandOutcome::Rpc {
+                method: methods::MESSAGE_SEND.into(),
+                params: serde_json::to_value(MessageSendParams {
+                    network,
+                    target,
+                    text: line.to_string(),
+                })
+                .map_err(|e| TuiError::Command(e.to_string()))?,
+            });
+        }
+
+        // Allow escaping a literal leading `/` via `//text`
+        if let Some(escaped) = line.strip_prefix("//") {
+            let (network, target) = require_chat_target(state)?;
+            return Ok(CommandOutcome::Rpc {
+                method: methods::MESSAGE_SEND.into(),
+                params: serde_json::to_value(MessageSendParams {
+                    network,
+                    target,
+                    text: format!("/{escaped}"),
+                })
+                .map_err(|e| TuiError::Command(e.to_string()))?,
+            });
+        }
+
+        let without_slash = &line[1..];
+        let (cmd_raw, rest) = match without_slash.split_once(char::is_whitespace) {
+            Some((c, r)) => (c, r.trim()),
+            None => (without_slash, ""),
+        };
+        let cmd = cmd_raw.to_ascii_lowercase();
+
+        if !self.specs.contains_key(&cmd) {
+            return Err(TuiError::Command(format!("unknown command: /{cmd}")));
+        }
+
+        match cmd.as_str() {
+            "join" => {
+                let network = require_network(state)?;
+                let mut parts = rest.split_whitespace();
+                let channel = parts
+                    .next()
+                    .ok_or_else(|| TuiError::Command("usage: /join <#channel> [key]".into()))?
+                    .to_string();
+                let key = parts.next().map(ToString::to_string);
+                rpc(
+                    methods::CHANNEL_JOIN,
+                    ChannelJoinParams {
+                        network,
+                        channel,
+                        key,
+                    },
+                )
+            }
+            "part" => {
+                let network = require_network(state)?;
+                let (channel, reason) = if rest.starts_with('#') || rest.starts_with('&') {
+                    match rest.split_once(char::is_whitespace) {
+                        Some((ch, r)) => (ch.to_string(), Some(r.trim().to_string())),
+                        None => (rest.to_string(), None),
+                    }
+                } else {
+                    let (_, cur_target) = require_chat_target(state)?;
+                    let r = if rest.is_empty() {
+                        None
+                    } else {
+                        Some(rest.to_string())
+                    };
+                    (cur_target, r)
+                };
+                rpc(
+                    methods::CHANNEL_PART,
+                    ChannelPartParams {
+                        network,
+                        channel,
+                        reason,
+                    },
+                )
+            }
+            "msg" => {
+                let network = require_network(state)?;
+                let (target, text) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| TuiError::Command("usage: /msg <target> <text>".into()))?;
+                rpc(
+                    methods::MESSAGE_SEND,
+                    MessageSendParams {
+                        network,
+                        target: target.to_string(),
+                        text: text.trim().to_string(),
+                    },
+                )
+            }
+            "query" => {
+                let network = require_network(state)?;
+                let target = rest
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| TuiError::Command("usage: /query <nick>".into()))?
+                    .to_string();
+                Ok(CommandOutcome::OpenQuery { network, target })
+            }
+            "me" => {
+                let (network, target) = require_chat_target(state)?;
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /me <action>".into()));
+                }
+                rpc(
+                    methods::MESSAGE_ACTION,
+                    MessageActionParams {
+                        network,
+                        target,
+                        text: rest.to_string(),
+                    },
+                )
+            }
+            "notice" => {
+                let network = require_network(state)?;
+                let (target, text) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| TuiError::Command("usage: /notice <target> <text>".into()))?;
+                rpc(
+                    methods::MESSAGE_NOTICE,
+                    MessageNoticeParams {
+                        network,
+                        target: target.to_string(),
+                        text: text.trim().to_string(),
+                    },
+                )
+            }
+            "nick" => {
+                let network = require_network(state)?;
+                let nick = rest
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| TuiError::Command("usage: /nick <new_nick>".into()))?
+                    .to_string();
+                rpc(methods::NICK_CHANGE, NickChangeParams { network, nick })
+            }
+            "topic" => {
+                let (network, channel) = require_chat_target(state)?;
+                let topic = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+                rpc(
+                    methods::CHANNEL_TOPIC,
+                    ChannelTopicParams {
+                        network,
+                        channel,
+                        topic,
+                    },
+                )
+            }
+            "whois" => {
+                let network = require_network(state)?;
+                let nick = rest
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| TuiError::Command("usage: /whois <nick>".into()))?
+                    .to_string();
+                rpc(methods::NICK_WHOIS, NickWhoisParams { network, nick })
+            }
+            "away" => {
+                let network = require_network(state)?;
+                let message = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+                rpc(methods::NICK_AWAY, NickAwayParams { network, message })
+            }
+            "mode" => {
+                let (network, channel) = require_chat_target(state)?;
+                let modes: Vec<String> = rest.split_whitespace().map(ToString::to_string).collect();
+                if modes.is_empty() {
+                    return Err(TuiError::Command("usage: /mode <modes...>".into()));
+                }
+                rpc(
+                    methods::CHANNEL_MODE,
+                    ChannelModeParams {
+                        network,
+                        channel,
+                        modes,
+                    },
+                )
+            }
+            "kick" => {
+                let (network, channel) = require_chat_target(state)?;
+                let (nick, reason) = match rest.split_once(char::is_whitespace) {
+                    Some((n, r)) => (n, Some(r.trim())),
+                    None if !rest.is_empty() => (rest, None),
+                    _ => return Err(TuiError::Command("usage: /kick <nick> [reason]".into())),
+                };
+                let line = match reason {
+                    Some(r) if !r.is_empty() => format!("KICK {channel} {nick} :{r}"),
+                    _ => format!("KICK {channel} {nick}"),
+                };
+                rpc(methods::MESSAGE_RAW, MessageRawParams { network, line })
+            }
+            "ban" => {
+                let (network, channel) = require_chat_target(state)?;
+                let mask = rest
+                    .split_whitespace()
+                    .next()
+                    .ok_or_else(|| TuiError::Command("usage: /ban <mask>".into()))?;
+                rpc(
+                    methods::CHANNEL_MODE,
+                    ChannelModeParams {
+                        network,
+                        channel,
+                        modes: vec!["+b".into(), mask.to_string()],
+                    },
+                )
+            }
+            "raw" => {
+                let network = require_network(state)?;
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /raw <irc_line>".into()));
+                }
+                rpc(
+                    methods::MESSAGE_RAW,
+                    MessageRawParams {
+                        network,
+                        line: rest.to_string(),
+                    },
+                )
+            }
+            "connect" => {
+                let network = if rest.is_empty() {
+                    require_network(state)?
+                } else {
+                    rest.split_whitespace().next().unwrap_or("").to_string()
+                };
+                rpc(methods::NETWORK_CONNECT, NetworkConnectParams { network })
+            }
+            "disconnect" => {
+                let (network, reason) = if rest.is_empty() {
+                    (require_network(state)?, None)
+                } else {
+                    match rest.split_once(char::is_whitespace) {
+                        Some((n, r)) => (n.to_string(), Some(r.trim().to_string())),
+                        None => (rest.to_string(), None),
+                    }
+                };
+                rpc(
+                    methods::NETWORK_DISCONNECT,
+                    NetworkDisconnectParams { network, reason },
+                )
+            }
+            "search" => {
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /search <query>".into()));
+                }
+                let active = state.active_buffer.as_ref();
+                Ok(CommandOutcome::Search(HistorySearchParams {
+                    query: rest.to_string(),
+                    network: active.map(|id| id.network.clone()),
+                    target: active
+                        .filter(|id| !id.is_server())
+                        .map(|id| id.target.clone()),
+                    sender_nick: None,
+                    limit: 20,
+                }))
+            }
+            "clear" => Ok(CommandOutcome::ClearBuffer),
+            "detach" => Ok(CommandOutcome::Detach),
+            "quit" => Ok(CommandOutcome::Quit),
+            other => Err(TuiError::Command(format!("unhandled command: /{other}"))),
+        }
+    }
+}
+
+/// Tab-completes slash commands, joined `#channel` names, or recency-weighted nicks
+/// at the current cursor position in `input`.
+#[must_use]
+pub fn complete_input(
+    text: &str,
+    cursor: usize,
+    state: &AppState,
+    registry: &CommandRegistry,
+) -> Option<(String, usize)> {
+    let before = &text[..cursor];
+    let after = &text[cursor..];
+    let word_start = before
+        .rfind(char::is_whitespace)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prefix = &before[word_start..];
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let replacement = if word_start == 0 && prefix.starts_with('/') {
+        let cmd_prefix = prefix[1..].to_ascii_lowercase();
+        let matched = registry
+            .names()
+            .into_iter()
+            .find(|name| name.starts_with(&cmd_prefix))?;
+        format!("/{matched} ")
+    } else if prefix.starts_with('#') || prefix.starts_with('&') {
+        let low = prefix.to_ascii_lowercase();
+        let active_net = state.active_buffer.as_ref().map(|b| b.network.as_str());
+        let matched = state
+            .buffers
+            .values()
+            .filter(|b| active_net.is_none_or(|n| b.id.network == n))
+            .find(|b| b.display_name.to_ascii_lowercase().starts_with(&low))?;
+        format!("{} ", matched.display_name)
+    } else {
+        let low = prefix.to_ascii_lowercase();
+        let buf = state.current_buffer()?;
+        // Prefer recency-weighted nicks first, then fall back to sorted member list.
+        let matched = buf
+            .recent_nicks
+            .iter()
+            .find(|n| n.to_ascii_lowercase().starts_with(&low))
+            .cloned()
+            .or_else(|| {
+                buf.members
+                    .iter()
+                    .find(|m| m.nick.to_ascii_lowercase().starts_with(&low))
+                    .map(|m| m.nick.clone())
+            })?;
+        if word_start == 0 {
+            format!("{matched}: ")
+        } else {
+            format!("{matched} ")
+        }
+    };
+
+    let mut new_text = String::with_capacity(word_start + replacement.len() + after.len());
+    new_text.push_str(&before[..word_start]);
+    new_text.push_str(&replacement);
+    let new_cursor = new_text.len();
+    new_text.push_str(after);
+    Some((new_text, new_cursor))
+}
+
+fn rpc<P: serde::Serialize>(method: &str, params: P) -> Result<CommandOutcome, TuiError> {
+    Ok(CommandOutcome::Rpc {
+        method: method.to_string(),
+        params: serde_json::to_value(params).map_err(|e| TuiError::Command(e.to_string()))?,
+    })
+}
+
+fn require_network(state: &AppState) -> Result<String, TuiError> {
+    state
+        .active_buffer
+        .as_ref()
+        .map(|b| b.network.clone())
+        .ok_or_else(|| TuiError::Command("no active network".into()))
+}
+
+fn require_chat_target(state: &AppState) -> Result<(String, String), TuiError> {
+    let id = state
+        .active_buffer
+        .as_ref()
+        .ok_or_else(|| TuiError::Command("no active buffer".into()))?;
+    if id.is_server() {
+        return Err(TuiError::Command(
+            "cannot send messages in the server buffer; join a channel or use /msg".into(),
+        ));
+    }
+    let display = state
+        .buffers
+        .get(id)
+        .map(|b| b.display_name.clone())
+        .unwrap_or_else(|| id.target.clone());
+    Ok((id.network.clone(), display))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LayoutConfig;
+    use crate::state::BufferId;
+    use crusty_ipc::ChannelMemberDto;
+
+    #[test]
+    fn parses_core_commands_and_completes_commands_channels_and_nicks() {
+        let reg = CommandRegistry::with_defaults();
+        let mut state = AppState::new(LayoutConfig::default());
+        {
+            let buf = state.ensure_buffer("libera", "#rust");
+            buf.members.push(ChannelMemberDto {
+                nick: "alice".into(),
+                prefixes: vec!['@'],
+                account: None,
+                away: None,
+            });
+            buf.members.push(ChannelMemberDto {
+                nick: "alex".into(),
+                prefixes: vec![],
+                account: None,
+                away: None,
+            });
+            buf.recent_nicks.push_front("alice".into());
+        }
+        state.select_buffer(BufferId::new("libera", "#rust"));
+
+        // Plain message -> message.send
+        let out = reg.parse_input("hello world", &state).unwrap();
+        assert!(
+            matches!(out, CommandOutcome::Rpc { ref method, .. } if method == methods::MESSAGE_SEND)
+        );
+
+        // /me -> message.action
+        let act = reg.parse_input("/me waves", &state).unwrap();
+        assert!(
+            matches!(act, CommandOutcome::Rpc { ref method, .. } if method == methods::MESSAGE_ACTION)
+        );
+
+        // /join -> channel.join
+        let join = reg.parse_input("/join #linux secret", &state).unwrap();
+        assert!(
+            matches!(join, CommandOutcome::Rpc { ref method, .. } if method == methods::CHANNEL_JOIN)
+        );
+
+        // /quit -> Quit
+        assert_eq!(
+            reg.parse_input("/quit", &state).unwrap(),
+            CommandOutcome::Quit
+        );
+
+        // Tab complete slash command
+        let (txt, _) = complete_input("/jo", 3, &state, &reg).unwrap();
+        assert_eq!(txt, "/join ");
+
+        // Tab complete channel
+        let (txt, _) = complete_input("/part #ru", 9, &state, &reg).unwrap();
+        assert_eq!(txt, "/part #rust ");
+
+        // Tab complete recency-weighted nick at start of line
+        let (txt, _) = complete_input("al", 2, &state, &reg).unwrap();
+        assert_eq!(txt, "alice: ");
+    }
+}

@@ -2,7 +2,28 @@
 //!
 //! Boundary invariant: MUST ONLY depend on `crusty-ipc` among workspace crates.
 
+pub mod action;
+pub mod app;
+pub mod client;
+pub mod commands;
+pub mod config;
+pub mod ctl;
+pub mod error;
+pub mod state;
+pub mod theme;
+pub mod ui;
+
+pub use action::{Action, Keymap};
+pub use client::{Endpoint, IpcClient};
+pub use commands::{complete_input, CommandOutcome, CommandRegistry};
+pub use config::{LayoutConfig, ThemeConfig, TokenSource, TuiConfig, XdgTuiPaths};
+pub use ctl::CtlCommand;
+pub use error::TuiError;
+pub use state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage};
+pub use theme::Theme;
+
 /// Returns TUI client metadata summary.
+#[must_use]
 pub fn client_banner() -> String {
     format!(
         "crusty v{} (ipc={})",

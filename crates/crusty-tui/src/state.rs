@@ -1,0 +1,817 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use crusty_ipc::{
+    ChannelListResult, ChannelMemberDto, ChannelNamesResult, ConnectionPhaseDto, EventEnvelope,
+    HistoryMessageDto, IpcEvent, NetworkListResult,
+};
+
+use crate::config::LayoutConfig;
+
+const MAX_INPUT_HISTORY: usize = 200;
+
+/// Unique identifier for a chat buffer in `AppState`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BufferId {
+    pub network: String,
+    /// Canonical lowercase target (`"*server*"` for the network status buffer).
+    pub target: String,
+}
+
+impl BufferId {
+    pub const SERVER_TARGET: &'static str = "*server*";
+
+    #[must_use]
+    pub fn server(network: impl Into<String>) -> Self {
+        Self {
+            network: network.into(),
+            target: Self::SERVER_TARGET.to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn new(network: impl Into<String>, target: impl AsRef<str>) -> Self {
+        Self {
+            network: network.into(),
+            target: target.as_ref().to_ascii_lowercase(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_server(&self) -> bool {
+        self.target == Self::SERVER_TARGET
+    }
+}
+
+/// Category of a buffer in the buffer tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    Server,
+    Channel,
+    Query,
+}
+
+/// Single rendered line/message inside a buffer's scrollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayMessage {
+    pub id: Option<i64>,
+    pub ts_ms: i64,
+    pub sender: Option<String>,
+    pub kind: String,
+    pub text: String,
+    pub is_highlight: bool,
+    pub is_echo: bool,
+}
+
+/// State of a single buffer (channel, query/DM, or server status buffer).
+#[derive(Debug, Clone)]
+pub struct BufferState {
+    pub id: BufferId,
+    pub display_name: String,
+    pub kind: BufferKind,
+    pub topic: Option<String>,
+    pub modes: String,
+    pub members: Vec<ChannelMemberDto>,
+    pub messages: Vec<DisplayMessage>,
+    pub unread_count: usize,
+    pub has_highlight: bool,
+    pub last_read_index: Option<usize>,
+    pub scroll_offset: usize,
+    pub history_exhausted: bool,
+    pub loading_history: bool,
+    /// Recently active nicks in this buffer (newest first) for tab completion.
+    pub recent_nicks: VecDeque<String>,
+}
+
+impl BufferState {
+    #[must_use]
+    pub fn new(id: BufferId, display_name: String, kind: BufferKind) -> Self {
+        Self {
+            id,
+            display_name,
+            kind,
+            topic: None,
+            modes: String::new(),
+            members: Vec::new(),
+            messages: Vec::new(),
+            unread_count: 0,
+            has_highlight: false,
+            last_read_index: None,
+            scroll_offset: 0,
+            history_exhausted: false,
+            loading_history: false,
+            recent_nicks: VecDeque::new(),
+        }
+    }
+
+    pub fn push_message(&mut self, msg: DisplayMessage, is_active: bool) {
+        if let Some(ref nick) = msg.sender {
+            self.record_recent_nick(nick);
+        }
+        if !is_active && !msg.is_echo {
+            if self.unread_count == 0 {
+                self.last_read_index = Some(self.messages.len());
+            }
+            self.unread_count += 1;
+            if msg.is_highlight {
+                self.has_highlight = true;
+            }
+        }
+        self.messages.push(msg);
+    }
+
+    pub fn prepend_history(&mut self, rows: Vec<HistoryMessageDto>) {
+        if rows.is_empty() {
+            self.history_exhausted = true;
+            self.loading_history = false;
+            return;
+        }
+        let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let dup = self.messages.iter().any(|m| m.id == Some(r.id));
+            if !dup {
+                incoming.push(DisplayMessage {
+                    id: Some(r.id),
+                    ts_ms: r.ts_ms,
+                    sender: r.sender_nick,
+                    kind: r.kind,
+                    text: r.body,
+                    is_highlight: r.is_highlight,
+                    is_echo: false,
+                });
+            }
+        }
+        let added = incoming.len();
+        if added > 0 {
+            incoming.extend(std::mem::take(&mut self.messages));
+            self.messages = incoming;
+            if let Some(idx) = self.last_read_index {
+                self.last_read_index = Some(idx + added);
+            }
+        }
+        self.loading_history = false;
+    }
+
+    pub fn sort_members(&mut self) {
+        self.members.sort_by(|a, b| {
+            let ra = best_prefix_rank(&a.prefixes);
+            let rb = best_prefix_rank(&b.prefixes);
+            ra.cmp(&rb).then_with(|| {
+                a.nick
+                    .to_ascii_lowercase()
+                    .cmp(&b.nick.to_ascii_lowercase())
+            })
+        });
+    }
+
+    pub fn mark_read(&mut self) {
+        self.unread_count = 0;
+        self.has_highlight = false;
+        self.last_read_index = None;
+    }
+
+    fn record_recent_nick(&mut self, nick: &str) {
+        self.recent_nicks.retain(|n| !n.eq_ignore_ascii_case(nick));
+        self.recent_nicks.push_front(nick.to_string());
+        if self.recent_nicks.len() > 64 {
+            self.recent_nicks.pop_back();
+        }
+    }
+}
+
+fn best_prefix_rank(prefixes: &[char]) -> u8 {
+    prefixes
+        .iter()
+        .map(|c| match c {
+            '~' => 0,
+            '&' => 1,
+            '@' => 2,
+            '%' => 3,
+            '+' => 4,
+            _ => 5,
+        })
+        .min()
+        .unwrap_or(6)
+}
+
+/// Summary of an IRC network displayed in the buffer tree and status bar.
+#[derive(Debug, Clone)]
+pub struct NetworkView {
+    pub name: String,
+    pub phase: ConnectionPhaseDto,
+    pub nick: String,
+    pub server: String,
+    pub port: u16,
+    pub tls: bool,
+    pub collapsed: bool,
+}
+
+/// Editable input bar state with history navigation.
+#[derive(Debug, Clone, Default)]
+pub struct InputState {
+    pub text: String,
+    /// Cursor byte offset into `text` (always on a UTF-8 char boundary).
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_pos: Option<usize>,
+    pub draft_before_history: String,
+}
+
+impl InputState {
+    pub fn insert_char(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.history_pos = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.prev_char_boundary(self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.history_pos = None;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = self.next_char_boundary(self.cursor);
+        self.text.drain(self.cursor..next);
+        self.history_pos = None;
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.prev_char_boundary(self.cursor);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = self.next_char_boundary(self.cursor);
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    pub fn kill_to_end(&mut self) {
+        self.text.truncate(self.cursor);
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.text[..self.cursor];
+        let trimmed_len = before.trim_end().len();
+        let word_start = before[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.text.drain(word_start..self.cursor);
+        self.cursor = word_start;
+    }
+
+    pub fn take_submit(&mut self) -> Option<String> {
+        let line = self.text.trim_end_matches(['\r', '\n']).to_string();
+        self.text.clear();
+        self.cursor = 0;
+        self.history_pos = None;
+        if line.is_empty() {
+            return None;
+        }
+        if self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+            if self.history.len() > MAX_INPUT_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        Some(line)
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next_pos = match self.history_pos {
+            None => {
+                self.draft_before_history = self.text.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_pos = Some(next_pos);
+        self.text = self.history[next_pos].clone();
+        self.cursor = self.text.len();
+    }
+
+    pub fn history_next(&mut self) {
+        let Some(pos) = self.history_pos else {
+            return;
+        };
+        if pos + 1 >= self.history.len() {
+            self.history_pos = None;
+            self.text = std::mem::take(&mut self.draft_before_history);
+        } else {
+            let next_pos = pos + 1;
+            self.history_pos = Some(next_pos);
+            self.text = self.history[next_pos].clone();
+        }
+        self.cursor = self.text.len();
+    }
+
+    fn prev_char_boundary(&self, idx: usize) -> usize {
+        let mut i = idx.saturating_sub(1);
+        while i > 0 && !self.text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_char_boundary(&self, idx: usize) -> usize {
+        let mut i = (idx + 1).min(self.text.len());
+        while i < self.text.len() && !self.text.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    }
+}
+
+/// Complete, pure, I/O-free state for the `crusty` TUI.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub layout: LayoutConfig,
+    pub networks: BTreeMap<String, NetworkView>,
+    pub buffers: BTreeMap<BufferId, BufferState>,
+    pub active_buffer: Option<BufferId>,
+    pub input: InputState,
+    pub status_notice: Option<String>,
+    pub last_seq: u64,
+    pub should_quit: bool,
+    pub should_detach: bool,
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new(layout: LayoutConfig) -> Self {
+        Self {
+            layout,
+            networks: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            active_buffer: None,
+            input: InputState::default(),
+            status_notice: None,
+            last_seq: 0,
+            should_quit: false,
+            should_detach: false,
+        }
+    }
+
+    /// Ensures a network and its server status buffer exist.
+    pub fn ensure_network(&mut self, name: &str) -> &mut NetworkView {
+        let server_id = BufferId::server(name);
+        self.buffers.entry(server_id.clone()).or_insert_with(|| {
+            BufferState::new(server_id.clone(), name.to_string(), BufferKind::Server)
+        });
+        if self.active_buffer.is_none() {
+            self.active_buffer = Some(server_id);
+        }
+        self.networks
+            .entry(name.to_string())
+            .or_insert_with(|| NetworkView {
+                name: name.to_string(),
+                phase: ConnectionPhaseDto::Disconnected,
+                nick: String::new(),
+                server: String::new(),
+                port: 6697,
+                tls: true,
+                collapsed: false,
+            })
+    }
+
+    /// Ensures a channel or query buffer exists and returns a mutable reference.
+    pub fn ensure_buffer(&mut self, network: &str, target: &str) -> &mut BufferState {
+        self.ensure_network(network);
+        let id = BufferId::new(network, target);
+        let kind = if target.starts_with('#') || target.starts_with('&') {
+            BufferKind::Channel
+        } else {
+            BufferKind::Query
+        };
+        let buf = self
+            .buffers
+            .entry(id.clone())
+            .or_insert_with(|| BufferState::new(id.clone(), target.to_string(), kind));
+        if self.active_buffer.is_none() {
+            self.active_buffer = Some(id);
+        }
+        buf
+    }
+
+    /// Applies an initial `network.list` RPC snapshot.
+    pub fn apply_network_list(&mut self, list: NetworkListResult) {
+        for net in list.networks {
+            {
+                let view = self.ensure_network(&net.name);
+                view.phase = net.phase;
+                view.nick = net.nick;
+                view.server = net.server;
+                view.port = net.port;
+                view.tls = net.tls;
+            }
+            for ch in net.channels {
+                self.ensure_buffer(&net.name, &ch);
+            }
+        }
+    }
+
+    /// Applies an initial `channel.list` RPC snapshot.
+    pub fn apply_channel_list(&mut self, list: ChannelListResult) {
+        for ch in list.channels {
+            let buf = self.ensure_buffer(&ch.network, &ch.name);
+            buf.topic = ch.topic;
+            buf.modes = ch.modes;
+        }
+    }
+
+    /// Applies a `channel.names` RPC snapshot.
+    pub fn apply_channel_names(&mut self, names: ChannelNamesResult) {
+        let buf = self.ensure_buffer(&names.network, &names.channel);
+        buf.members = names.members;
+        buf.sort_members();
+    }
+
+    /// Applies a live `crusty-ipc` push event to `AppState`.
+    pub fn apply_event(&mut self, env: EventEnvelope) {
+        self.last_seq = env.seq;
+        let ts_ms = parse_rfc3339_ms(&env.ts).unwrap_or(0);
+
+        match env.event {
+            IpcEvent::NetworkStateChanged {
+                network,
+                phase,
+                nick,
+            } => {
+                let view = self.ensure_network(&network);
+                view.phase = phase;
+                if !nick.is_empty() {
+                    view.nick = nick;
+                }
+            }
+            IpcEvent::ChannelJoined {
+                network,
+                channel,
+                nick,
+                is_self,
+            } => {
+                let id = BufferId::new(&network, &channel);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
+                let buf = self.ensure_buffer(&network, &channel);
+                if !buf
+                    .members
+                    .iter()
+                    .any(|m| m.nick.eq_ignore_ascii_case(&nick))
+                {
+                    buf.members.push(ChannelMemberDto {
+                        nick: nick.clone(),
+                        prefixes: Vec::new(),
+                        account: None,
+                        away: None,
+                    });
+                    buf.sort_members();
+                }
+                buf.push_message(
+                    DisplayMessage {
+                        id: None,
+                        ts_ms,
+                        sender: Some(nick.clone()),
+                        kind: "join".into(),
+                        text: format!("{nick} joined {channel}"),
+                        is_highlight: false,
+                        is_echo: is_self,
+                    },
+                    is_active,
+                );
+                if is_self {
+                    self.active_buffer = Some(id);
+                }
+            }
+            IpcEvent::ChannelParted {
+                network,
+                channel,
+                nick,
+                reason,
+                is_self,
+            } => {
+                let id = BufferId::new(&network, &channel);
+                if is_self {
+                    self.buffers.remove(&id);
+                    if self.active_buffer.as_ref() == Some(&id) {
+                        self.active_buffer = Some(BufferId::server(&network));
+                    }
+                } else if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                    let is_active = self.active_buffer.as_ref() == Some(&id);
+                    let suffix = reason
+                        .as_deref()
+                        .filter(|r| !r.is_empty())
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    buf.push_message(
+                        DisplayMessage {
+                            id: None,
+                            ts_ms,
+                            sender: Some(nick.clone()),
+                            kind: "part".into(),
+                            text: format!("{nick} left {channel}{suffix}"),
+                            is_highlight: false,
+                            is_echo: false,
+                        },
+                        is_active,
+                    );
+                }
+            }
+            IpcEvent::ChannelKicked {
+                network,
+                channel,
+                nick,
+                by,
+                reason,
+                is_self,
+            } => {
+                let id = BufferId::new(&network, &channel);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                    buf.push_message(
+                        DisplayMessage {
+                            id: None,
+                            ts_ms,
+                            sender: by.clone(),
+                            kind: "kick".into(),
+                            text: format!(
+                                "{nick} was kicked by {} ({})",
+                                by.as_deref().unwrap_or("server"),
+                                reason.as_deref().unwrap_or("")
+                            ),
+                            is_highlight: is_self,
+                            is_echo: false,
+                        },
+                        is_active,
+                    );
+                }
+            }
+            IpcEvent::ChannelTopic {
+                network,
+                channel,
+                topic,
+                set_by,
+            } => {
+                let id = BufferId::new(&network, &channel);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
+                let buf = self.ensure_buffer(&network, &channel);
+                buf.topic = topic.clone();
+                buf.push_message(
+                    DisplayMessage {
+                        id: None,
+                        ts_ms,
+                        sender: set_by,
+                        kind: "topic".into(),
+                        text: format!("Topic: {}", topic.as_deref().unwrap_or("(cleared)")),
+                        is_highlight: false,
+                        is_echo: false,
+                    },
+                    is_active,
+                );
+            }
+            IpcEvent::ChannelMode {
+                network,
+                channel,
+                modes,
+            } => {
+                let buf = self.ensure_buffer(&network, &channel);
+                buf.modes = modes.join(" ");
+            }
+            IpcEvent::ChannelNamesUpdated {
+                network,
+                channel,
+                members,
+            } => {
+                let buf = self.ensure_buffer(&network, &channel);
+                buf.members = members;
+                buf.sort_members();
+            }
+            IpcEvent::MessageReceived {
+                network,
+                target,
+                sender,
+                kind,
+                text,
+                server_time,
+                is_highlight,
+                is_echo,
+                ..
+            } => {
+                let msg_ts = server_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_ms)
+                    .unwrap_or(ts_ms);
+                let id = BufferId::new(&network, &target);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
+                let buf = self.ensure_buffer(&network, &target);
+                buf.push_message(
+                    DisplayMessage {
+                        id: None,
+                        ts_ms: msg_ts,
+                        sender,
+                        kind,
+                        text,
+                        is_highlight,
+                        is_echo,
+                    },
+                    is_active,
+                );
+            }
+            IpcEvent::UserNick {
+                network,
+                old_nick,
+                new_nick,
+                is_self,
+            } => {
+                if is_self {
+                    if let Some(net) = self.networks.get_mut(&network) {
+                        net.nick = new_nick.clone();
+                    }
+                }
+                for (id, buf) in &mut self.buffers {
+                    if id.network == network {
+                        let mut changed = false;
+                        for m in &mut buf.members {
+                            if m.nick.eq_ignore_ascii_case(&old_nick) {
+                                m.nick = new_nick.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            buf.sort_members();
+                        }
+                    }
+                }
+            }
+            IpcEvent::UserQuit { network, nick, .. } => {
+                for (id, buf) in &mut self.buffers {
+                    if id.network == network {
+                        buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                    }
+                }
+            }
+            IpcEvent::UserAway {
+                network,
+                nick,
+                message,
+            } => {
+                for (id, buf) in &mut self.buffers {
+                    if id.network == network {
+                        for m in &mut buf.members {
+                            if m.nick.eq_ignore_ascii_case(&nick) {
+                                m.away = message.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            IpcEvent::UserAccount {
+                network,
+                nick,
+                account,
+            } => {
+                for (id, buf) in &mut self.buffers {
+                    if id.network == network {
+                        for m in &mut buf.members {
+                            if m.nick.eq_ignore_ascii_case(&nick) {
+                                m.account = account.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            IpcEvent::ReadMarkerUpdated {
+                network, target, ..
+            } => {
+                let id = BufferId::new(&network, &target);
+                if let Some(buf) = self.buffers.get_mut(&id) {
+                    buf.mark_read();
+                }
+            }
+            IpcEvent::StreamLagged { dropped_count } => {
+                self.status_notice = Some(format!(
+                    "Event stream lagged ({dropped_count} events dropped); resyncing..."
+                ));
+            }
+        }
+    }
+
+    /// Returns the ordered list of visible buffer IDs (server buffer followed by channels/queries per network).
+    #[must_use]
+    pub fn ordered_buffers(&self) -> Vec<BufferId> {
+        let mut out = Vec::new();
+        for (net_name, net) in &self.networks {
+            let server_id = BufferId::server(net_name);
+            if self.buffers.contains_key(&server_id) {
+                out.push(server_id);
+            }
+            if !net.collapsed {
+                for id in self.buffers.keys() {
+                    if &id.network == net_name && !id.is_server() {
+                        out.push(id.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn current_buffer(&self) -> Option<&BufferState> {
+        self.active_buffer
+            .as_ref()
+            .and_then(|id| self.buffers.get(id))
+    }
+
+    pub fn current_buffer_mut(&mut self) -> Option<&mut BufferState> {
+        let id = self.active_buffer.clone()?;
+        self.buffers.get_mut(&id)
+    }
+
+    pub fn next_buffer(&mut self) {
+        let list = self.ordered_buffers();
+        if list.is_empty() {
+            return;
+        }
+        let idx = self
+            .active_buffer
+            .as_ref()
+            .and_then(|cur| list.iter().position(|id| id == cur))
+            .map(|i| (i + 1) % list.len())
+            .unwrap_or(0);
+        self.select_buffer(list[idx].clone());
+    }
+
+    pub fn prev_buffer(&mut self) {
+        let list = self.ordered_buffers();
+        if list.is_empty() {
+            return;
+        }
+        let idx = self
+            .active_buffer
+            .as_ref()
+            .and_then(|cur| list.iter().position(|id| id == cur))
+            .map(|i| if i == 0 { list.len() - 1 } else { i - 1 })
+            .unwrap_or(0);
+        self.select_buffer(list[idx].clone());
+    }
+
+    pub fn select_buffer(&mut self, id: BufferId) {
+        self.active_buffer = Some(id.clone());
+        if let Some(buf) = self.buffers.get_mut(&id) {
+            buf.mark_read();
+        }
+    }
+
+    pub fn push_local_system_message(&mut self, text: impl Into<String>) {
+        let msg = DisplayMessage {
+            id: None,
+            ts_ms: 0,
+            sender: None,
+            kind: "system".into(),
+            text: text.into(),
+            is_highlight: false,
+            is_echo: true,
+        };
+        if let Some(buf) = self.current_buffer_mut() {
+            buf.push_message(msg, true);
+        } else {
+            self.status_notice = Some(msg.text);
+        }
+    }
+
+    /// Total unread count across all buffers.
+    #[must_use]
+    pub fn total_unread(&self) -> usize {
+        self.buffers.values().map(|b| b.unread_count).sum()
+    }
+}
+
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let dt = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+    Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
