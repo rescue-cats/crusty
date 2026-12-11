@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RUST_VERSION=1.88-alpine3.22
+ARG RUST_VERSION=1.89-alpine3.22
 
 # ------------------------------------------------------------------------------
 # Base Rust musl toolchain
