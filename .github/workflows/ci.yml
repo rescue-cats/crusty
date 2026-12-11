@@ -1,0 +1,72 @@
+name: CI
+
+# Never trigger on direct pushes to main (only pull requests to main + manual dispatch).
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    name: Release Gates (fmt, clippy, test, boundaries, deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Run containerized release test & audit gates
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: test
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify minimal runtime image builds
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: false
+          cache-from: type=gha
+
+  e2e:
+    name: E2E (Dockerized Ergo IRCd)
+    runs-on: ubuntu-latest
+    services:
+      ergo:
+        image: ghcr.io/ergochat/ergo:stable
+        ports:
+          - 6667:6667
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build E2E test image (release-only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: e2e
+          load: true
+          tags: crusty-e2e:ci
+          cache-from: type=gha
+
+      - name: Run E2E tests against Ergo IRCd
+        run: |
+          docker run --rm --network host \
+            -e ERGO_ADDR=127.0.0.1:6667 \
+            crusty-e2e:ci
