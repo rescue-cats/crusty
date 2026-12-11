@@ -14,8 +14,13 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rescue-cats/crusty"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
+
+[workspace.dependencies]
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+thiserror = "2.0"
+tracing = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
