@@ -1,0 +1,390 @@
+use std::io;
+
+use crossterm::event::{Event, EventStream};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crusty_ipc::{
+    methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
+    EventEnvelope, HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams,
+    HistorySearchResult, NetworkListResult,
+};
+use futures_util::StreamExt;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::action::{Action, Keymap};
+use crate::client::IpcClient;
+use crate::commands::{complete_input, CommandOutcome, CommandRegistry};
+use crate::config::TuiConfig;
+use crate::error::TuiError;
+use crate::state::{AppState, BufferId};
+use crate::theme::Theme;
+use crate::ui;
+
+const HISTORY_PAGE_SIZE: usize = 50;
+
+/// Runs the interactive `ratatui` + `crossterm` TUI loop against a connected [`IpcClient`].
+pub async fn run_interactive(
+    client: IpcClient,
+    mut event_rx: mpsc::Receiver<EventEnvelope>,
+    config: TuiConfig,
+) -> Result<(), TuiError> {
+    let theme = Theme::from_config(&config.theme);
+    let keymap = Keymap::from_config(&config.keybindings);
+    let registry = CommandRegistry::with_defaults();
+    let mut state = AppState::new(config.layout.clone());
+
+    bootstrap_state(&client, &mut state).await;
+
+    // Install terminal restore guard & panic hook
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let _restore = TerminalRestoreGuard;
+
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut term_events = EventStream::new();
+
+    loop {
+        terminal.draw(|frame| ui::draw(frame, &state, &theme))?;
+
+        if state.should_quit || state.should_detach {
+            let _ = client.call_raw(methods::SESSION_DETACH, json!({})).await;
+            break;
+        }
+
+        tokio::select! {
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key_ev))) => {
+                        if let Some(action) = keymap.resolve(key_ev) {
+                            handle_action(action, &mut state, &client, &registry).await;
+                        }
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+            maybe_ipc = event_rx.recv() => {
+                match maybe_ipc {
+                    Some(env) => {
+                        state.apply_event(env);
+                    }
+                    None => {
+                        state.status_notice = Some("Disconnected from crustyd".into());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Applies a single [`Action`] to [`AppState`] and dispatches any required IPC calls.
+pub async fn handle_action(
+    action: Action,
+    state: &mut AppState,
+    client: &IpcClient,
+    registry: &CommandRegistry,
+) {
+    match action {
+        Action::NextBuffer => {
+            state.next_buffer();
+            sync_active_buffer(client, state).await;
+        }
+        Action::PrevBuffer => {
+            state.prev_buffer();
+            sync_active_buffer(client, state).await;
+        }
+        Action::ToggleBufferTree => {
+            state.layout.show_buffer_tree = !state.layout.show_buffer_tree;
+        }
+        Action::ToggleNicklist => {
+            state.layout.show_nicklist = !state.layout.show_nicklist;
+        }
+        Action::ScrollUp(n) => {
+            let should_fetch = if let Some(buf) = state.current_buffer_mut() {
+                buf.scroll_offset = buf.scroll_offset.saturating_add(n);
+                !buf.history_exhausted
+                    && !buf.loading_history
+                    && buf.scroll_offset >= buf.messages.len().saturating_sub(5)
+            } else {
+                false
+            };
+            if should_fetch {
+                load_older_history(client, state).await;
+            }
+        }
+        Action::ScrollDown(n) => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.scroll_offset = buf.scroll_offset.saturating_sub(n);
+            }
+        }
+        Action::ScrollToBottom => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.scroll_offset = 0;
+            }
+        }
+        Action::LoadOlderHistory => {
+            load_older_history(client, state).await;
+        }
+        Action::InsertChar(c) => state.input.insert_char(c),
+        Action::InsertNewline => state.input.insert_char('\n'),
+        Action::Backspace => state.input.backspace(),
+        Action::Delete => state.input.delete(),
+        Action::CursorLeft => state.input.move_left(),
+        Action::CursorRight => state.input.move_right(),
+        Action::CursorHome => state.input.move_home(),
+        Action::CursorEnd => state.input.move_end(),
+        Action::KillToEnd => state.input.kill_to_end(),
+        Action::DeleteWordBack => state.input.delete_word_back(),
+        Action::HistoryPrev => state.input.history_prev(),
+        Action::HistoryNext => state.input.history_next(),
+        Action::TabComplete => {
+            if let Some((new_text, new_cursor)) =
+                complete_input(&state.input.text, state.input.cursor, state, registry)
+            {
+                state.input.text = new_text;
+                state.input.cursor = new_cursor;
+            }
+        }
+        Action::SubmitInput => {
+            if let Some(line) = state.input.take_submit() {
+                execute_input_line(&line, state, client, registry).await;
+            }
+        }
+        Action::RunCommand(cmd) => {
+            execute_input_line(&cmd, state, client, registry).await;
+        }
+        Action::MarkRead => {
+            mark_active_read(client, state).await;
+        }
+        Action::Detach => {
+            state.should_detach = true;
+        }
+        Action::Quit => {
+            state.should_quit = true;
+        }
+    }
+}
+
+async fn execute_input_line(
+    line: &str,
+    state: &mut AppState,
+    client: &IpcClient,
+    registry: &CommandRegistry,
+) {
+    match registry.parse_input(line, state) {
+        Ok(CommandOutcome::Rpc { method, params }) => {
+            if let Err(e) = client.call_raw(&method, params).await {
+                state.push_local_system_message(format!("Error: {e}"));
+            }
+        }
+        Ok(CommandOutcome::OpenQuery { network, target }) => {
+            state.ensure_buffer(&network, &target);
+            state.select_buffer(BufferId::new(&network, &target));
+            sync_active_buffer(client, state).await;
+        }
+        Ok(CommandOutcome::ClearBuffer) => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.messages.clear();
+                buf.scroll_offset = 0;
+            }
+        }
+        Ok(CommandOutcome::Detach) => {
+            state.should_detach = true;
+        }
+        Ok(CommandOutcome::Quit) => {
+            state.should_quit = true;
+        }
+        Ok(CommandOutcome::Search(params)) => {
+            match client
+                .call::<_, HistorySearchResult>(methods::HISTORY_SEARCH, &params)
+                .await
+            {
+                Ok(res) => {
+                    if res.messages.is_empty() {
+                        state.push_local_system_message(format!(
+                            "Search '{}': no matches",
+                            params.query
+                        ));
+                    } else {
+                        state.push_local_system_message(format!(
+                            "Search '{}' ({} matches):",
+                            params.query,
+                            res.messages.len()
+                        ));
+                        for m in res.messages {
+                            state.push_local_system_message(format!(
+                                "  {}/{} <{}> {}",
+                                m.network,
+                                m.target,
+                                m.sender_nick.as_deref().unwrap_or("*"),
+                                m.body
+                            ));
+                        }
+                    }
+                }
+                Err(e) => state.push_local_system_message(format!("Search error: {e}")),
+            }
+        }
+        Err(e) => state.push_local_system_message(format!("{e}")),
+    }
+}
+
+async fn bootstrap_state(client: &IpcClient, state: &mut AppState) {
+    if let Ok(list) = client
+        .call::<_, NetworkListResult>(methods::NETWORK_LIST, &json!({}))
+        .await
+    {
+        state.apply_network_list(list);
+    }
+    if let Ok(chans) = client
+        .call::<_, ChannelListResult>(methods::CHANNEL_LIST, &ChannelListParams { network: None })
+        .await
+    {
+        state.apply_channel_list(chans);
+    }
+    sync_active_buffer(client, state).await;
+}
+
+async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
+    let Some(id) = state.active_buffer.clone() else {
+        return;
+    };
+    if id.is_server() {
+        return;
+    }
+
+    // Fetch names for channels
+    if id.target.starts_with('#') || id.target.starts_with('&') {
+        if let Ok(names) = client
+            .call::<_, ChannelNamesResult>(
+                methods::CHANNEL_NAMES,
+                &ChannelNamesParams {
+                    network: id.network.clone(),
+                    channel: id.target.clone(),
+                },
+            )
+            .await
+        {
+            state.apply_channel_names(names);
+        }
+    }
+
+    // Fetch initial history page if buffer has no messages yet
+    let needs_history = state
+        .buffers
+        .get(&id)
+        .is_some_and(|b| b.messages.is_empty() && !b.history_exhausted);
+    if needs_history {
+        if let Ok(hist) = client
+            .call::<_, HistoryFetchResult>(
+                methods::HISTORY_FETCH,
+                &HistoryFetchParams {
+                    network: id.network.clone(),
+                    target: id.target.clone(),
+                    before_id: None,
+                    after_id: None,
+                    before_ts_ms: None,
+                    after_ts_ms: None,
+                    limit: HISTORY_PAGE_SIZE,
+                },
+            )
+            .await
+        {
+            if let Some(buf) = state.buffers.get_mut(&id) {
+                buf.prepend_history(hist.messages);
+            }
+        }
+    }
+
+    mark_active_read(client, state).await;
+}
+
+async fn load_older_history(client: &IpcClient, state: &mut AppState) {
+    let Some(id) = state.active_buffer.clone() else {
+        return;
+    };
+    if id.is_server() {
+        return;
+    }
+    let before_id = match state.buffers.get_mut(&id) {
+        Some(buf) => {
+            buf.loading_history = true;
+            buf.messages.iter().find_map(|m| m.id)
+        }
+        None => return,
+    };
+
+    if let Ok(hist) = client
+        .call::<_, HistoryFetchResult>(
+            methods::HISTORY_FETCH,
+            &HistoryFetchParams {
+                network: id.network.clone(),
+                target: id.target.clone(),
+                before_id,
+                after_id: None,
+                before_ts_ms: None,
+                after_ts_ms: None,
+                limit: HISTORY_PAGE_SIZE,
+            },
+        )
+        .await
+    {
+        if let Some(buf) = state.buffers.get_mut(&id) {
+            buf.prepend_history(hist.messages);
+        }
+    } else if let Some(buf) = state.buffers.get_mut(&id) {
+        buf.loading_history = false;
+    }
+}
+
+async fn mark_active_read(client: &IpcClient, state: &mut AppState) {
+    let Some(id) = state.active_buffer.clone() else {
+        return;
+    };
+    if id.is_server() {
+        return;
+    }
+    let (last_ts, last_id) = match state.buffers.get_mut(&id) {
+        Some(buf) => {
+            buf.mark_read();
+            let ts = buf.messages.last().map(|m| m.ts_ms).unwrap_or(0);
+            let mid = buf.messages.iter().rev().find_map(|m| m.id);
+            (ts, mid)
+        }
+        None => return,
+    };
+    let _ = client
+        .call_raw(
+            methods::HISTORY_MARK_READ,
+            serde_json::to_value(HistoryMarkReadParams {
+                network: id.network,
+                target: id.target,
+                last_read_ts_ms: last_ts,
+                last_read_msg_id: last_id,
+            })
+            .unwrap(),
+        )
+        .await;
+}
+
+struct TerminalRestoreGuard;
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}

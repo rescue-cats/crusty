@@ -1,0 +1,400 @@
+use crusty_ipc::ConnectionPhaseDto;
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+use crate::state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage};
+use crate::theme::Theme;
+
+/// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md` & ADR-0001.
+pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
+    let area = frame.area();
+    if area.height < 4 || area.width < 10 {
+        return;
+    }
+
+    // Vertical split: main 3-pane area | 1-row status bar | 3-row input box
+    let v_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let main_area = v_chunks[0];
+    let status_area = v_chunks[1];
+    let input_area = v_chunks[2];
+
+    let show_tree = state.layout.show_buffer_tree && area.width >= 40;
+    let show_nicks = state.layout.show_nicklist
+        && area.width >= state.layout.nicklist_min_width
+        && state
+            .current_buffer()
+            .is_some_and(|b| b.kind == BufferKind::Channel);
+
+    let mut h_constraints = Vec::with_capacity(3);
+    if show_tree {
+        h_constraints.push(Constraint::Length(state.layout.buffer_tree_width));
+    }
+    h_constraints.push(Constraint::Min(20));
+    if show_nicks {
+        h_constraints.push(Constraint::Length(state.layout.nicklist_width));
+    }
+
+    let h_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(h_constraints)
+        .split(main_area);
+
+    let mut idx = 0;
+    if show_tree {
+        render_buffer_tree(frame, h_chunks[idx], state, theme);
+        idx += 1;
+    }
+    let chat_area = h_chunks[idx];
+    idx += 1;
+    render_chat_pane(frame, chat_area, state, theme);
+
+    if show_nicks {
+        render_nicklist(frame, h_chunks[idx], state, theme);
+    }
+
+    render_status_bar(frame, status_area, state, theme);
+    render_input_bar(frame, input_area, state, theme);
+}
+
+fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let mut items = Vec::new();
+
+    for (net_name, net) in &state.networks {
+        let arrow = if net.collapsed { "▸" } else { "▾" };
+        let server_id = BufferId::server(net_name);
+        let is_active = state.active_buffer.as_ref() == Some(&server_id);
+        let style = if is_active {
+            Style::default()
+                .bg(theme.active_buffer_bg)
+                .fg(theme.active_buffer_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+        };
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!("{arrow} {net_name}"),
+            style,
+        ))));
+
+        if !net.collapsed {
+            for (id, buf) in &state.buffers {
+                if &id.network != net_name || id.is_server() {
+                    continue;
+                }
+                let is_cur = state.active_buffer.as_ref() == Some(id);
+                let prefix = match buf.kind {
+                    BufferKind::Query => "@",
+                    BufferKind::Channel | BufferKind::Server => "",
+                };
+                let badge = if buf.has_highlight {
+                    format!(" [{}]*", buf.unread_count.max(1))
+                } else if buf.unread_count > 0 {
+                    format!(" [{}]", buf.unread_count)
+                } else {
+                    String::new()
+                };
+
+                let row_style = if is_cur {
+                    Style::default()
+                        .bg(theme.active_buffer_bg)
+                        .fg(theme.active_buffer_fg)
+                        .add_modifier(Modifier::BOLD)
+                } else if buf.has_highlight {
+                    Style::default()
+                        .fg(theme.highlight)
+                        .add_modifier(Modifier::BOLD)
+                } else if buf.unread_count > 0 {
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg)
+                };
+
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("  {prefix}{}{badge}", buf.display_name),
+                    row_style,
+                ))));
+            }
+        }
+    }
+
+    let block = Block::default()
+        .title(" Buffers ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border));
+    let list = List::new(items).block(block);
+    frame.render_widget(list, area);
+}
+
+fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(area);
+
+    let topic_area = chunks[0];
+    let msg_area = chunks[1];
+
+    let Some(buf) = state.current_buffer() else {
+        let empty = Paragraph::new("No active buffer. Waiting for crustyd...")
+            .style(Style::default().fg(theme.system_fg))
+            .block(
+                Block::default()
+                    .title(" Crusty ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border_focused)),
+            );
+        frame.render_widget(empty, area);
+        return;
+    };
+
+    // Topic header
+    let topic_text = match &buf.topic {
+        Some(t) if !t.is_empty() => format!("{} — {t}", buf.display_name),
+        _ => buf.display_name.clone(),
+    };
+    let topic_widget = Paragraph::new(topic_text)
+        .style(Style::default().fg(theme.fg))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border_focused)),
+        );
+    frame.render_widget(topic_widget, topic_area);
+
+    // Message viewport
+    let inner_height = msg_area.height.saturating_sub(2) as usize;
+    let lines = build_message_lines(buf, &state.layout.timestamp_format, theme, msg_area.width);
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(inner_height);
+    let offset_from_bottom = buf.scroll_offset.min(max_scroll);
+    let scroll_top = max_scroll.saturating_sub(offset_from_bottom);
+
+    let messages_widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_top as u16, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border_focused)),
+        );
+    frame.render_widget(messages_widget, msg_area);
+}
+
+fn build_message_lines(
+    buf: &BufferState,
+    ts_format: &str,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(buf.messages.len() + 1);
+    let divider_width = width.saturating_sub(4).max(16) as usize;
+
+    for (idx, msg) in buf.messages.iter().enumerate() {
+        if buf.last_read_index == Some(idx) {
+            let label = " unread ";
+            let side = divider_width.saturating_sub(label.len()) / 2;
+            let bar = format!("{}{label}{}", "─".repeat(side), "─".repeat(side));
+            lines.push(Line::from(Span::styled(
+                bar,
+                Style::default()
+                    .fg(theme.unread_divider)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(format_message_line(msg, ts_format, theme));
+    }
+    lines
+}
+
+fn format_message_line(msg: &DisplayMessage, ts_format: &str, theme: &Theme) -> Line<'static> {
+    let ts = format_ts_ms(msg.ts_ms, ts_format);
+    let mut spans = vec![Span::styled(
+        format!("{ts} "),
+        Style::default().fg(theme.timestamp),
+    )];
+
+    let body_style = if msg.is_highlight {
+        Style::default()
+            .fg(theme.highlight)
+            .add_modifier(Modifier::BOLD)
+    } else if matches!(
+        msg.kind.as_str(),
+        "join" | "part" | "quit" | "topic" | "kick" | "system"
+    ) {
+        Style::default().fg(theme.system_fg)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+
+    match msg.kind.as_str() {
+        "action" => {
+            let nick = msg.sender.as_deref().unwrap_or("*");
+            spans.push(Span::styled(
+                format!("* {nick} "),
+                Style::default()
+                    .fg(theme.nick_color(nick))
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            spans.push(Span::styled(msg.text.clone(), body_style));
+        }
+        "notice" => {
+            let nick = msg.sender.as_deref().unwrap_or("server");
+            spans.push(Span::styled(
+                format!("-{nick}- "),
+                Style::default()
+                    .fg(theme.nick_color(nick))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(msg.text.clone(), body_style));
+        }
+        "privmsg" => {
+            if let Some(ref nick) = msg.sender {
+                spans.push(Span::styled(
+                    format!("<{nick}> "),
+                    Style::default().fg(theme.nick_color(nick)),
+                ));
+            }
+            spans.push(Span::styled(msg.text.clone(), body_style));
+        }
+        _ => {
+            spans.push(Span::styled(format!("-- {}", msg.text), body_style));
+        }
+    }
+
+    Line::from(spans)
+}
+
+fn render_nicklist(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(buf) = state.current_buffer() else {
+        return;
+    };
+
+    let items: Vec<ListItem<'_>> = buf
+        .members
+        .iter()
+        .map(|m| {
+            let prefix = m.prefixes.first().copied().unwrap_or(' ');
+            let style = if m.away.is_some() {
+                Style::default().fg(theme.away_fg)
+            } else {
+                Style::default().fg(theme.nick_color(&m.nick))
+            };
+            ListItem::new(Line::from(Span::styled(
+                format!("{prefix}{}", m.nick),
+                style,
+            )))
+        })
+        .collect();
+
+    let title = format!(" Users ({}) ", buf.members.len());
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border));
+    let list = List::new(items).block(block);
+    frame.render_widget(list, area);
+}
+
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let text = if let Some(buf) = state.current_buffer() {
+        let net = state.networks.get(&buf.id.network);
+        let nick = net.map(|n| n.nick.as_str()).unwrap_or("-");
+        let phase = net.map(|n| phase_label(n.phase)).unwrap_or("disconnected");
+        let modes = if buf.modes.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", buf.modes)
+        };
+        let unread = state.total_unread();
+        let unread_part = if unread > 0 {
+            format!(" [unread: {unread}]")
+        } else {
+            String::new()
+        };
+        let notice = state
+            .status_notice
+            .as_deref()
+            .map(|n| format!(" | {n}"))
+            .unwrap_or_default();
+
+        format!(
+            " [{}/{}] [nick: {nick}]{modes} [{phase}]{unread_part}{notice}",
+            buf.id.network, buf.display_name
+        )
+    } else {
+        let notice = state
+            .status_notice
+            .as_deref()
+            .unwrap_or("crusty — disconnected");
+        format!(" {notice}")
+    };
+
+    let bar = Paragraph::new(text).style(
+        Style::default()
+            .bg(theme.status_bg)
+            .fg(theme.status_fg)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_widget(bar, area);
+}
+
+fn render_input_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let prompt = "> ";
+    let line = format!("{prompt}{}", state.input.text);
+    let input = Paragraph::new(line)
+        .style(Style::default().fg(theme.fg))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border)),
+        );
+    frame.render_widget(input, area);
+
+    // Position terminal cursor accurately using unicode display width.
+    let before_cursor = &state.input.text[..state.input.cursor.min(state.input.text.len())];
+    let cursor_x = area.x + 1 + prompt.width() as u16 + before_cursor.width() as u16;
+    let max_x = area.x + area.width.saturating_sub(2);
+    frame.set_cursor_position(Position::new(cursor_x.min(max_x), area.y + 1));
+}
+
+fn phase_label(phase: ConnectionPhaseDto) -> &'static str {
+    match phase {
+        ConnectionPhaseDto::Disconnected => "disconnected",
+        ConnectionPhaseDto::Connecting => "connecting",
+        ConnectionPhaseDto::NegotiatingCaps => "negotiating",
+        ConnectionPhaseDto::Authenticating => "authenticating",
+        ConnectionPhaseDto::Registering => "registering",
+        ConnectionPhaseDto::Registered => "connected",
+        ConnectionPhaseDto::Reconnecting => "reconnecting",
+    }
+}
+
+fn format_ts_ms(ts_ms: i64, fmt: &str) -> String {
+    if ts_ms <= 0 {
+        return "--:--".into();
+    }
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts_ms) * 1_000_000)
+    else {
+        return "--:--".into();
+    };
+    let h = dt.hour();
+    let m = dt.minute();
+    let s = dt.second();
+    if fmt.contains("%S") {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{h:02}:{m:02}")
+    }
+}

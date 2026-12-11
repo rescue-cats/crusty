@@ -1,0 +1,354 @@
+use std::collections::BTreeMap;
+
+use crusty_ipc::{
+    in_memory_pair, methods, ChannelMemberDto, ConnectionPhaseDto, DaemonStatusResult,
+    EventEnvelope, HistoryFetchResult, HistoryMessageDto, IpcEvent, MessageSendParams,
+    NetworkListResult, NetworkSummary, RpcResponse, SessionHelloResult, WireFrame,
+    PROTOCOL_VERSION,
+};
+use crusty_tui::app::handle_action;
+use crusty_tui::ctl::{run_ctl, CtlCommand};
+use crusty_tui::ui;
+use crusty_tui::{
+    Action, AppState, BufferId, CommandRegistry, DisplayMessage, IpcClient, LayoutConfig, Theme,
+};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+fn render_to_string(state: &AppState, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let theme = Theme::default();
+    terminal
+        .draw(|frame| ui::draw(frame, state, &theme))
+        .unwrap();
+
+    let buf = terminal.backend().buffer();
+    let mut lines = Vec::with_capacity(height as usize);
+    for y in 0..height {
+        let mut row = String::with_capacity(width as usize);
+        for x in 0..width {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        lines.push(row.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+fn sample_state() -> AppState {
+    let mut state = AppState::new(LayoutConfig::default());
+    state.apply_network_list(NetworkListResult {
+        networks: vec![
+            NetworkSummary {
+                name: "libera".into(),
+                phase: ConnectionPhaseDto::Registered,
+                nick: "me".into(),
+                server: "irc.libera.chat".into(),
+                port: 6697,
+                tls: true,
+                active_caps: vec!["server-time".into()],
+                channels: vec!["#rust".into(), "#linux".into()],
+            },
+            NetworkSummary {
+                name: "oftc".into(),
+                phase: ConnectionPhaseDto::Disconnected,
+                nick: "me".into(),
+                server: "irc.oftc.net".into(),
+                port: 6697,
+                tls: true,
+                active_caps: vec![],
+                channels: vec![],
+            },
+        ],
+    });
+    state.networks.get_mut("oftc").unwrap().collapsed = true;
+
+    let rust_id = BufferId::new("libera", "#rust");
+    state.select_buffer(rust_id.clone());
+
+    {
+        let rust_buf = state.buffers.get_mut(&rust_id).unwrap();
+        rust_buf.topic = Some("Rust programming language".into());
+        rust_buf.modes = "+nt".into();
+        rust_buf.members = vec![
+            ChannelMemberDto {
+                nick: "charlie".into(),
+                prefixes: vec![],
+                account: None,
+                away: Some("AFK".into()),
+            },
+            ChannelMemberDto {
+                nick: "alice".into(),
+                prefixes: vec!['@'],
+                account: None,
+                away: None,
+            },
+            ChannelMemberDto {
+                nick: "bob".into(),
+                prefixes: vec!['+'],
+                account: None,
+                away: None,
+            },
+        ];
+        rust_buf.sort_members();
+
+        // 2026-12-11T18:01:00Z = 1797012060000 ms
+        rust_buf.messages.push(DisplayMessage {
+            id: Some(1),
+            ts_ms: 1_797_012_060_000,
+            sender: Some("bob".into()),
+            kind: "privmsg".into(),
+            text: "anyone tried ratatui?".into(),
+            is_highlight: false,
+            is_echo: false,
+        });
+        rust_buf.messages.push(DisplayMessage {
+            id: Some(2),
+            ts_ms: 1_797_012_120_000,
+            sender: Some("alice".into()),
+            kind: "privmsg".into(),
+            text: "yes, works great".into(),
+            is_highlight: false,
+            is_echo: false,
+        });
+        rust_buf.last_read_index = Some(2);
+        rust_buf.messages.push(DisplayMessage {
+            id: Some(3),
+            ts_ms: 1_797_012_240_000,
+            sender: Some("charlie".into()),
+            kind: "privmsg".into(),
+            text: "me: check this out".into(),
+            is_highlight: true,
+            is_echo: false,
+        });
+    }
+
+    // Add unread highlight to #linux so buffer tree shows badge
+    let linux_id = BufferId::new("libera", "#linux");
+    state.buffers.get_mut(&linux_id).unwrap().push_message(
+        DisplayMessage {
+            id: Some(4),
+            ts_ms: 1_797_012_300_000,
+            sender: Some("dave".into()),
+            kind: "privmsg".into(),
+            text: "ping me".into(),
+            is_highlight: true,
+            is_echo: false,
+        },
+        false,
+    );
+
+    state.input.text = "hello #rust".into();
+    state.input.cursor = state.input.text.len();
+    state
+}
+
+#[test]
+fn three_pane_layout_and_responsive_nicklist_autohide() {
+    let state = sample_state();
+
+    // Wide terminal (110x14 >= nicklist_min_width 100): all 3 panes visible
+    let wide = render_to_string(&state, 110, 14);
+    assert!(wide.contains("Buffers"));
+    assert!(wide.contains("▾ libera"));
+    assert!(wide.contains("#linux [1]*"));
+    assert!(wide.contains("#rust — Rust programming language"));
+    assert!(wide.contains("unread"));
+    assert!(wide.contains("Users (3)"));
+    assert!(wide.contains("@alice"));
+    assert!(wide.contains("+bob"));
+    assert!(wide.contains("charlie"));
+    assert!(wide.contains("[libera/#rust] [nick: me] [+nt] [connected] [unread: 1]"));
+    assert!(wide.contains("> hello #rust"));
+
+    // Verify prefix ordering in nicklist (@alice before +bob before charlie)
+    let pos_alice = wide.find("@alice").unwrap();
+    let pos_bob = wide.find("+bob").unwrap();
+    let pos_charlie = wide.find(" charlie").unwrap();
+    assert!(pos_alice < pos_bob && pos_bob < pos_charlie);
+
+    // Narrow terminal (80x14 < nicklist_min_width 100): nicklist auto-hidden
+    let narrow = render_to_string(&state, 80, 14);
+    assert!(narrow.contains("Buffers"));
+    assert!(narrow.contains("#rust — Rust programming language"));
+    assert!(!narrow.contains("Users (3)"));
+
+    // Toggle buffer tree off -> only center chat pane remains
+    let mut no_tree = state.clone();
+    no_tree.layout.show_buffer_tree = false;
+    no_tree.layout.show_nicklist = false;
+    let chat_only = render_to_string(&no_tree, 80, 14);
+    assert!(!chat_only.contains("Buffers"));
+    assert!(!chat_only.contains("Users (3)"));
+    assert!(chat_only.contains("#rust — Rust programming language"));
+
+    // Inline insta snapshots for deterministic status bar rendering
+    insta::assert_snapshot!(
+        wide.lines().nth(10).unwrap(),
+        @" [libera/#rust] [nick: me] [+nt] [connected] [unread: 1]"
+    );
+    insta::assert_snapshot!(
+        narrow.lines().nth(10).unwrap(),
+        @" [libera/#rust] [nick: me] [+nt] [connected] [unread: 1]"
+    );
+}
+
+#[tokio::test]
+async fn ipc_client_mock_server_events_actions_and_ctl_round_trip() {
+    let (client_conn, mut server_conn) = in_memory_pair(16 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        // 1. session.hello
+        let Some(WireFrame::Request(hello)) = server_conn.read_frame().await.unwrap() else {
+            panic!("expected session.hello");
+        };
+        assert_eq!(hello.method, methods::SESSION_HELLO);
+        server_conn
+            .send_response(
+                RpcResponse::ok(
+                    hello.id,
+                    &SessionHelloResult {
+                        server_version: "0.1.0".into(),
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        session_id: "sess-1".into(),
+                        last_seq: 0,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Push a live message.received event concurrently
+        server_conn
+            .send_event(&EventEnvelope {
+                seq: 1,
+                ts: "2026-12-11T18:05:00Z".into(),
+                event: IpcEvent::MessageReceived {
+                    network: "libera".into(),
+                    target: "#rust".into(),
+                    sender: Some("alice".into()),
+                    kind: "privmsg".into(),
+                    text: "live push message".into(),
+                    msgid: Some("m-99".into()),
+                    server_time: None,
+                    tags: BTreeMap::new(),
+                    is_highlight: false,
+                    is_echo: false,
+                },
+            })
+            .await
+            .unwrap();
+
+        // 2. daemon.status (via crusty ctl status)
+        let Some(WireFrame::Request(st_req)) = server_conn.read_frame().await.unwrap() else {
+            panic!("expected daemon.status");
+        };
+        assert_eq!(st_req.method, methods::DAEMON_STATUS);
+        server_conn
+            .send_response(
+                RpcResponse::ok(
+                    st_req.id,
+                    &DaemonStatusResult {
+                        version: "0.1.0".into(),
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        uptime_secs: 42,
+                        connected_networks: 1,
+                        active_ipc_sessions: 1,
+                        bouncer_enabled: false,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 3. message.send (via TUI Action::SubmitInput)
+        let Some(WireFrame::Request(send_req)) = server_conn.read_frame().await.unwrap() else {
+            panic!("expected message.send");
+        };
+        assert_eq!(send_req.method, methods::MESSAGE_SEND);
+        let send_p: MessageSendParams = serde_json::from_value(send_req.params).unwrap();
+        assert_eq!(send_p.network, "libera");
+        assert_eq!(send_p.target, "#rust");
+        assert_eq!(send_p.text, "hello from tui");
+        server_conn
+            .send_response(RpcResponse::ok(send_req.id, &serde_json::json!({})).unwrap())
+            .await
+            .unwrap();
+
+        // 4. history.fetch (via crusty ctl history)
+        let Some(WireFrame::Request(hist_req)) = server_conn.read_frame().await.unwrap() else {
+            panic!("expected history.fetch");
+        };
+        assert_eq!(hist_req.method, methods::HISTORY_FETCH);
+        server_conn
+            .send_response(
+                RpcResponse::ok(
+                    hist_req.id,
+                    &HistoryFetchResult {
+                        messages: vec![HistoryMessageDto {
+                            id: 7,
+                            network: "libera".into(),
+                            target: "#rust".into(),
+                            ts_ms: 1_797_012_060_000,
+                            msgid: None,
+                            kind: "privmsg".into(),
+                            sender_nick: Some("bob".into()),
+                            body: "stored backlog".into(),
+                            tags: BTreeMap::new(),
+                            is_highlight: false,
+                        }],
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (client, hello, mut event_rx) =
+        IpcClient::from_connection(client_conn, "crusty-tui", None, None)
+            .await
+            .unwrap();
+    assert_eq!(hello.session_id, "sess-1");
+
+    // Verify push event arrives and updates AppState
+    let mut state = AppState::new(LayoutConfig::default());
+    let ev = event_rx.recv().await.unwrap();
+    state.apply_event(ev);
+    let rust_id = BufferId::new("libera", "#rust");
+    assert_eq!(state.buffers[&rust_id].messages.len(), 1);
+    assert_eq!(
+        state.buffers[&rust_id].messages[0].text,
+        "live push message"
+    );
+
+    // Verify crusty ctl status (human + json)
+    let status_out = run_ctl(&client, CtlCommand::Status, false).await.unwrap();
+    assert!(status_out.contains("uptime=42s"));
+    assert!(status_out.contains("networks=1"));
+
+    // Verify TUI Action::SubmitInput dispatches message.send RPC
+    let registry = CommandRegistry::with_defaults();
+    state.select_buffer(rust_id);
+    state.input.text = "hello from tui".into();
+    state.input.cursor = state.input.text.len();
+    handle_action(Action::SubmitInput, &mut state, &client, &registry).await;
+
+    // Verify crusty ctl history
+    let hist_out = run_ctl(
+        &client,
+        CtlCommand::History {
+            network: "libera".into(),
+            target: "#rust".into(),
+            limit: 10,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(hist_out.contains("[7] <bob> stored backlog"));
+
+    server_task.await.unwrap();
+}
