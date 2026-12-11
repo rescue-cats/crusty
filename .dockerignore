@@ -1,0 +1,13 @@
+.git
+.github
+target
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.pid
+logs/
+dist/
+.DS_Store
+.env
+.env.*

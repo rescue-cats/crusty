@@ -1,0 +1,18 @@
+[package]
+name = "crusty-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crusty"
+path = "src/main.rs"
+
+[dependencies]
+# Hard boundary invariant: crusty-tui MUST ONLY depend on crusty-ipc internally.
+crusty-ipc = { path = "../crusty-ipc" }
+
+[lints]
+workspace = true

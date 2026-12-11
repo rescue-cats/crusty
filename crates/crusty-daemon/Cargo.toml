@@ -1,0 +1,20 @@
+[package]
+name = "crusty-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crustyd"
+path = "src/main.rs"
+
+[dependencies]
+crusty-bouncer = { path = "../crusty-bouncer" }
+crusty-core = { path = "../crusty-core" }
+crusty-ipc = { path = "../crusty-ipc" }
+crusty-storage = { path = "../crusty-storage" }
+
+[lints]
+workspace = true

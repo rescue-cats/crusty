@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crusty-core",
+    "crates/crusty-ipc",
+    "crates/crusty-storage",
+    "crates/crusty-bouncer",
+    "crates/crusty-daemon",
+    "crates/crusty-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rescue-cats/crusty"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
