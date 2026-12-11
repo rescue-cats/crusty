@@ -1,0 +1,675 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crusty_core::{CtcpMessage, Message, Priority};
+use crusty_ipc::{
+    error_code, is_protocol_compatible, methods, ChannelJoinParams, ChannelListParams,
+    ChannelListResult, ChannelModeParams, ChannelNamesParams, ChannelNamesResult,
+    ChannelPartParams, ChannelTopicParams, DaemonReloadResult, DaemonStatusResult, EventEnvelope,
+    HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams, HistoryMessageDto,
+    HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent, MessageActionParams,
+    MessageCtcpParams, MessageNoticeParams, MessageRawParams, MessageSendParams, MessageSendResult,
+    NetworkAddParams, NetworkConnectParams, NetworkDisconnectParams, NetworkListResult,
+    NetworkRemoveParams, NickAwayParams, NickChangeParams, NickWhoisParams, ReadMarkerDto,
+    RpcError, RpcRequest, RpcResponse, SessionHelloParams, SessionHelloResult, SessionPingResult,
+    SessionSubscribeParams, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
+};
+use crusty_storage::{HistoryCursor, ReadMarker, SearchFilter, StoredId, StoredMessage};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
+
+use crate::event_bus::{now_rfc3339, now_unix_ms, EventBus};
+use crate::network_manager::NetworkManager;
+use crate::storage_worker::StorageWorkerHandle;
+
+/// Control signals sent from RPC handlers (`daemon.reload`, `daemon.shutdown`) to `DaemonRuntime`.
+pub enum DaemonControl {
+    Reload(oneshot::Sender<Result<String, String>>),
+    Shutdown,
+}
+
+/// Shared state accessible by every active IPC session handler.
+pub struct IpcServerContext {
+    pub started_at: Instant,
+    pub event_bus: EventBus,
+    pub networks: Arc<NetworkManager>,
+    pub storage: StorageWorkerHandle,
+    pub auth_token: RwLock<Option<String>>,
+    pub allow_raw_commands: RwLock<bool>,
+    pub bouncer_enabled: RwLock<bool>,
+    pub control_tx: mpsc::Sender<DaemonControl>,
+    pub active_sessions: AtomicUsize,
+    pub next_session_id: AtomicU64,
+    pub session_changed: Notify,
+}
+
+impl IpcServerContext {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        event_bus: EventBus,
+        networks: Arc<NetworkManager>,
+        storage: StorageWorkerHandle,
+        auth_token: Option<String>,
+        allow_raw_commands: bool,
+        bouncer_enabled: bool,
+        control_tx: mpsc::Sender<DaemonControl>,
+    ) -> Self {
+        Self {
+            started_at: Instant::now(),
+            event_bus,
+            networks,
+            storage,
+            auth_token: RwLock::new(auth_token),
+            allow_raw_commands: RwLock::new(allow_raw_commands),
+            bouncer_enabled: RwLock::new(bouncer_enabled),
+            control_tx,
+            active_sessions: AtomicUsize::new(0),
+            next_session_id: AtomicU64::new(1),
+            session_changed: Notify::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.active_sessions.load(Ordering::SeqCst)
+    }
+}
+
+struct SessionGuard {
+    ctx: Arc<IpcServerContext>,
+}
+
+impl SessionGuard {
+    fn enter(ctx: Arc<IpcServerContext>) -> Self {
+        ctx.active_sessions.fetch_add(1, Ordering::SeqCst);
+        ctx.session_changed.notify_waiters();
+        Self { ctx }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.ctx.active_sessions.fetch_sub(1, Ordering::SeqCst);
+        self.ctx.session_changed.notify_waiters();
+    }
+}
+
+/// Runs a single bidirectional JSON-RPC 2.0 + push-event IPC session until detach,
+/// EOF, protocol error, or daemon shutdown.
+pub async fn serve_connection<S>(
+    mut conn: IpcConnection<S>,
+    ctx: Arc<IpcServerContext>,
+    require_token: bool,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _guard = SessionGuard::enter(Arc::clone(&ctx));
+
+    let mut authed = false;
+    let mut filter = SubscriptionFilter::default();
+    let mut event_rx: Option<broadcast::Receiver<EventEnvelope>> = None;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => {
+                return;
+            }
+            frame_res = conn.read_frame() => {
+                let frame = match frame_res {
+                    Ok(Some(f)) => f,
+                    Ok(None) => return,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "IPC connection closed with framing error");
+                        return;
+                    }
+                };
+
+                let WireFrame::Request(req) = frame else {
+                    continue;
+                };
+
+                if !authed {
+                    if req.method != methods::SESSION_HELLO {
+                        let _ = conn
+                            .send_error(
+                                req.id,
+                                RpcError::unauthorized("session.hello must be the first request"),
+                            )
+                            .await;
+                        continue;
+                    }
+                    match handle_hello(&req, &ctx, require_token).await {
+                        Ok((resp, sub_filter)) => {
+                            authed = true;
+                            filter = sub_filter;
+                            event_rx = Some(ctx.event_bus.subscribe());
+                            if conn.send_response(resp).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = conn.send_error(req.id, err).await;
+                        }
+                    }
+                    continue;
+                }
+
+                // Authenticated request dispatch
+                if req.method == methods::SESSION_SUBSCRIBE {
+                    match parse_params::<SessionSubscribeParams>(req.params) {
+                        Ok(p) => {
+                            filter = p.subscriptions;
+                            if let Ok(resp) = RpcResponse::ok(req.id, &json!({"subscribed": true})) {
+                                if conn.send_response(resp).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if conn.send_error(req.id, err).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if req.method == methods::SESSION_DETACH {
+                    if let Ok(resp) = RpcResponse::ok(req.id, &json!({"detached": true})) {
+                        let _ = conn.send_response(resp).await;
+                    }
+                    return;
+                }
+
+                let resp = dispatch_rpc(req, &ctx).await;
+                if conn.send_response(resp).await.is_err() {
+                    return;
+                }
+            }
+            ev_res = async {
+                match event_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match ev_res {
+                    Ok(envelope) => {
+                        if filter.matches(&envelope.event) && conn.send_event(&envelope).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(dropped_count)) => {
+                        let lagged = EventEnvelope {
+                            seq: ctx.event_bus.last_seq(),
+                            ts: now_rfc3339(),
+                            event: IpcEvent::StreamLagged { dropped_count },
+                        };
+                        if conn.send_event(&lagged).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
+    }
+}
+
+async fn handle_hello(
+    req: &RpcRequest,
+    ctx: &IpcServerContext,
+    require_token: bool,
+) -> Result<(RpcResponse, SubscriptionFilter), RpcError> {
+    let params: SessionHelloParams = parse_params(req.params.clone())?;
+
+    if !is_protocol_compatible(&params.protocol_version, PROTOCOL_VERSION) {
+        return Err(RpcError::version_mismatch(format!(
+            "incompatible protocol_version '{}' (server supports '{}')",
+            params.protocol_version, PROTOCOL_VERSION
+        )));
+    }
+
+    let expected_token = ctx.auth_token.read().await.clone();
+    if require_token || expected_token.is_some() {
+        let Some(expected) = expected_token else {
+            return Err(RpcError::unauthorized("server auth token not configured"));
+        };
+        let Some(provided) = params.token.as_deref() else {
+            return Err(RpcError::unauthorized("missing bearer token"));
+        };
+        if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+            return Err(RpcError::unauthorized("invalid bearer token"));
+        }
+    }
+
+    let id_num = ctx.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let result = SessionHelloResult {
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION.to_string(),
+        session_id: format!("sess-{id_num}"),
+        last_seq: ctx.event_bus.last_seq(),
+    };
+
+    let resp = RpcResponse::ok(req.id.clone(), &result)
+        .map_err(|e| RpcError::new(error_code::INTERNAL_ERROR, e.to_string()))?;
+
+    Ok((resp, params.subscriptions.unwrap_or_default()))
+}
+
+async fn dispatch_rpc(req: RpcRequest, ctx: &IpcServerContext) -> RpcResponse {
+    let id = req.id.clone();
+    match dispatch_rpc_inner(req, ctx).await {
+        Ok(val) => RpcResponse {
+            jsonrpc: crusty_ipc::JSONRPC_VERSION.into(),
+            id,
+            result: Some(val),
+            error: None,
+        },
+        Err(err) => RpcResponse::err(id, err),
+    }
+}
+
+async fn dispatch_rpc_inner(
+    req: RpcRequest,
+    ctx: &IpcServerContext,
+) -> Result<serde_json::Value, RpcError> {
+    match req.method.as_str() {
+        // ---------------------------------------------------------------------
+        // session.*
+        // ---------------------------------------------------------------------
+        methods::SESSION_PING => to_json(&SessionPingResult { ts: now_rfc3339() }),
+
+        // ---------------------------------------------------------------------
+        // daemon.*
+        // ---------------------------------------------------------------------
+        methods::DAEMON_STATUS => {
+            let connected_networks = ctx.networks.connected_count().await;
+            let bouncer_enabled = *ctx.bouncer_enabled.read().await;
+            to_json(&DaemonStatusResult {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                uptime_secs: ctx.started_at.elapsed().as_secs(),
+                connected_networks,
+                active_ipc_sessions: ctx.active_session_count(),
+                bouncer_enabled,
+            })
+        }
+        methods::DAEMON_RELOAD => {
+            let (tx, rx) = oneshot::channel();
+            ctx.control_tx
+                .send(DaemonControl::Reload(tx))
+                .await
+                .map_err(|_| RpcError::new(error_code::INTERNAL_ERROR, "daemon shutting down"))?;
+            match rx.await {
+                Ok(Ok(msg)) => to_json(&DaemonReloadResult {
+                    reloaded: true,
+                    message: msg,
+                }),
+                Ok(Err(err)) => to_json(&DaemonReloadResult {
+                    reloaded: false,
+                    message: err,
+                }),
+                Err(_) => Err(RpcError::new(
+                    error_code::INTERNAL_ERROR,
+                    "reload task dropped",
+                )),
+            }
+        }
+        methods::DAEMON_SHUTDOWN => {
+            let _ = ctx.control_tx.send(DaemonControl::Shutdown).await;
+            Ok(json!({"shutting_down": true}))
+        }
+
+        // ---------------------------------------------------------------------
+        // network.*
+        // ---------------------------------------------------------------------
+        methods::NETWORK_LIST => {
+            let networks = ctx.networks.list_networks().await;
+            to_json(&NetworkListResult { networks })
+        }
+        methods::NETWORK_CONNECT => {
+            let p: NetworkConnectParams = parse_params(req.params)?;
+            ctx.networks
+                .connect_network(&p.network)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NETWORK_DISCONNECT => {
+            let p: NetworkDisconnectParams = parse_params(req.params)?;
+            ctx.networks
+                .disconnect_network(&p.network, p.reason)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NETWORK_ADD => {
+            let p: NetworkAddParams = parse_params(req.params)?;
+            ctx.networks
+                .add_network(p)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NETWORK_REMOVE => {
+            let p: NetworkRemoveParams = parse_params(req.params)?;
+            ctx.networks
+                .remove_network(&p.network)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+
+        // ---------------------------------------------------------------------
+        // channel.*
+        // ---------------------------------------------------------------------
+        methods::CHANNEL_LIST => {
+            let p: ChannelListParams = parse_params(req.params)?;
+            let channels = ctx
+                .networks
+                .list_channels(p.network.as_deref())
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&ChannelListResult { channels })
+        }
+        methods::CHANNEL_JOIN => {
+            let p: ChannelJoinParams = parse_params(req.params)?;
+            let mut args = vec![p.channel];
+            if let Some(key) = p.key {
+                args.push(key);
+            }
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("JOIN", args),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::CHANNEL_PART => {
+            let p: ChannelPartParams = parse_params(req.params)?;
+            let mut args = vec![p.channel];
+            if let Some(reason) = p.reason {
+                args.push(reason);
+            }
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("PART", args),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::CHANNEL_TOPIC => {
+            let p: ChannelTopicParams = parse_params(req.params)?;
+            let mut args = vec![p.channel];
+            if let Some(topic) = p.topic {
+                args.push(topic);
+            }
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("TOPIC", args),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::CHANNEL_NAMES => {
+            let p: ChannelNamesParams = parse_params(req.params)?;
+            let members = ctx
+                .networks
+                .channel_names(&p.network, &p.channel)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&ChannelNamesResult {
+                network: p.network,
+                channel: p.channel,
+                members,
+            })
+        }
+        methods::CHANNEL_MODE => {
+            let p: ChannelModeParams = parse_params(req.params)?;
+            let mut args = vec![p.channel];
+            args.extend(p.modes);
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("MODE", args),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+
+        // ---------------------------------------------------------------------
+        // message.*
+        // ---------------------------------------------------------------------
+        methods::MESSAGE_SEND => {
+            let p: MessageSendParams = parse_params(req.params)?;
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("PRIVMSG", vec![p.target, p.text]),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&MessageSendResult { msgid: None })
+        }
+        methods::MESSAGE_NOTICE => {
+            let p: MessageNoticeParams = parse_params(req.params)?;
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("NOTICE", vec![p.target, p.text]),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&MessageSendResult { msgid: None })
+        }
+        methods::MESSAGE_ACTION => {
+            let p: MessageActionParams = parse_params(req.params)?;
+            let body = CtcpMessage::Action(p.text).to_wire();
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("PRIVMSG", vec![p.target, body]),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&MessageSendResult { msgid: None })
+        }
+        methods::MESSAGE_CTCP => {
+            let p: MessageCtcpParams = parse_params(req.params)?;
+            let body = CtcpMessage::Unknown {
+                tag: p.tag.to_ascii_uppercase(),
+                params: p.params,
+            }
+            .to_wire();
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("PRIVMSG", vec![p.target, body]),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&MessageSendResult { msgid: None })
+        }
+        methods::MESSAGE_RAW => {
+            if !*ctx.allow_raw_commands.read().await {
+                return Err(RpcError::unauthorized(
+                    "message.raw is disabled by configuration",
+                ));
+            }
+            let p: MessageRawParams = parse_params(req.params)?;
+            let msg: Message = p
+                .line
+                .parse()
+                .map_err(|e| RpcError::invalid_params(format!("invalid raw IRC line: {e}")))?;
+            ctx.networks
+                .send_message(&p.network, msg, Priority::Interactive)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+
+        // ---------------------------------------------------------------------
+        // history.*
+        // ---------------------------------------------------------------------
+        methods::HISTORY_FETCH => {
+            let p: HistoryFetchParams = parse_params(req.params)?;
+            let cursor = if let Some(id) = p.before_id {
+                HistoryCursor::BeforeId(id)
+            } else if let Some(id) = p.after_id {
+                HistoryCursor::AfterId(id)
+            } else if let Some(ts) = p.before_ts_ms {
+                HistoryCursor::BeforeTsMs(ts)
+            } else if let Some(ts) = p.after_ts_ms {
+                HistoryCursor::AfterTsMs(ts)
+            } else {
+                HistoryCursor::Latest
+            };
+            let rows = ctx
+                .storage
+                .fetch_history(&p.network, &p.target.to_ascii_lowercase(), cursor, p.limit)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            let messages = rows.into_iter().map(stored_to_dto).collect();
+            to_json(&HistoryFetchResult { messages })
+        }
+        methods::HISTORY_SEARCH => {
+            let p: HistorySearchParams = parse_params(req.params)?;
+            let filter = SearchFilter {
+                network: p.network,
+                target: p.target.map(|t| t.to_ascii_lowercase()),
+                sender_nick: p.sender_nick,
+                since_ts_ms: None,
+                until_ts_ms: None,
+            };
+            let rows = ctx
+                .storage
+                .search_messages(&p.query, filter, p.limit)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            let messages = rows.into_iter().map(stored_to_dto).collect();
+            to_json(&HistorySearchResult { messages })
+        }
+        methods::HISTORY_MARK_READ => {
+            let p: HistoryMarkReadParams = parse_params(req.params)?;
+            let marker = ReadMarker {
+                network: p.network.clone(),
+                target: p.target.to_ascii_lowercase(),
+                last_read_ts_ms: p.last_read_ts_ms,
+                last_read_msg_id: p.last_read_msg_id.map(StoredId),
+                updated_at_ms: now_unix_ms(),
+            };
+            ctx.storage
+                .set_read_marker(marker)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+
+            ctx.event_bus.publish(IpcEvent::ReadMarkerUpdated {
+                network: p.network.clone(),
+                target: p.target.clone(),
+                last_read_ts_ms: p.last_read_ts_ms,
+                last_read_msg_id: p.last_read_msg_id,
+            });
+
+            to_json(&ReadMarkerDto {
+                network: p.network,
+                target: p.target,
+                last_read_ts_ms: p.last_read_ts_ms,
+                last_read_msg_id: p.last_read_msg_id,
+            })
+        }
+
+        // ---------------------------------------------------------------------
+        // nick.*
+        // ---------------------------------------------------------------------
+        methods::NICK_CHANGE => {
+            let p: NickChangeParams = parse_params(req.params)?;
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("NICK", vec![p.nick]),
+                    Priority::Control,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NICK_WHOIS => {
+            let p: NickWhoisParams = parse_params(req.params)?;
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("WHOIS", vec![p.nick]),
+                    Priority::Background,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NICK_AWAY => {
+            let p: NickAwayParams = parse_params(req.params)?;
+            let args = p.message.into_iter().collect();
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("AWAY", args),
+                    Priority::Interactive,
+                )
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+
+        other => Err(RpcError::method_not_found(other)),
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(val: serde_json::Value) -> Result<T, RpcError> {
+    serde_json::from_value(val).map_err(|e| RpcError::invalid_params(e.to_string()))
+}
+
+fn to_json<T: serde::Serialize>(val: &T) -> Result<serde_json::Value, RpcError> {
+    serde_json::to_value(val).map_err(|e| RpcError::new(error_code::INTERNAL_ERROR, e.to_string()))
+}
+
+fn stored_to_dto(msg: StoredMessage) -> HistoryMessageDto {
+    HistoryMessageDto {
+        id: msg.id.0,
+        network: msg.network,
+        target: msg.target_display,
+        ts_ms: msg.ts_ms,
+        msgid: msg.msgid,
+        kind: msg.kind.as_str().to_string(),
+        sender_nick: msg.sender_nick,
+        body: msg.body,
+        tags: msg.tags,
+        is_highlight: msg.is_highlight,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.ct_eq(b))
+}

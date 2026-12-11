@@ -1,0 +1,663 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use crusty_core::{
+    BoxedStream, CoreError, IrcFrameReader, IrcFrameWriter, Message, TransportConfig,
+};
+use crusty_daemon::{DaemonOptions, DaemonRuntime, StreamConnector, XdgPaths};
+use crusty_ipc::{
+    connect_tls, connect_unix, error_code, methods, DaemonReloadResult, DaemonStatusResult,
+    EventEnvelope, HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams,
+    HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent, IpcTlsClientConfig,
+    IpcTlsVerifyMode, MessageSendParams, NetworkListResult, RpcRequest, RpcResponse,
+    SessionHelloParams, SessionHelloResult, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{split, AsyncRead, AsyncWrite, DuplexStream};
+use tokio::sync::Mutex;
+
+/// Deterministic in-memory mock IRCd connector handing out pre-wired `tokio::io::duplex` streams.
+struct MockIrcConnector {
+    streams: Mutex<BTreeMap<String, Vec<DuplexStream>>>,
+}
+
+impl MockIrcConnector {
+    fn new() -> Self {
+        Self {
+            streams: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    async fn register_stream(&self, network: &str) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        self.streams
+            .lock()
+            .await
+            .entry(network.to_string())
+            .or_default()
+            .push(client);
+        server
+    }
+}
+
+#[async_trait]
+impl StreamConnector for MockIrcConnector {
+    async fn connect(
+        &self,
+        network: &str,
+        _config: &TransportConfig,
+    ) -> Result<BoxedStream, CoreError> {
+        let mut guard = self.streams.lock().await;
+        let stream = guard
+            .get_mut(network)
+            .and_then(|v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.remove(0))
+                }
+            })
+            .ok_or_else(|| {
+                CoreError::Transport(crusty_core::TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("no mock stream registered for {network}"),
+                )))
+            })?;
+        Ok(BoxedStream::new(stream))
+    }
+}
+
+fn test_xdg(base: &std::path::Path) -> XdgPaths {
+    XdgPaths {
+        config_dir: base.join("config"),
+        data_dir: base.join("data"),
+        runtime_dir: base.join("run"),
+    }
+}
+
+async fn send_rpc<S, P>(
+    conn: &mut IpcConnection<S>,
+    id: i64,
+    method: &str,
+    params: &P,
+) -> RpcResponse
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    P: serde::Serialize,
+{
+    conn.send_request(RpcRequest::typed(id, method, params).unwrap())
+        .await
+        .unwrap();
+    loop {
+        match conn.read_frame().await.unwrap().unwrap() {
+            WireFrame::Response(resp) => return resp,
+            WireFrame::Notification(_) => continue,
+            WireFrame::Request(_) => panic!("unexpected server request"),
+        }
+    }
+}
+
+async fn read_next_event<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut IpcConnection<S>,
+) -> EventEnvelope {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match conn.read_frame().await.unwrap().unwrap() {
+                WireFrame::Notification(notif) if notif.method == methods::EVENT_PUSH => {
+                    return serde_json::from_value(notif.params).unwrap();
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for IPC push event")
+}
+
+/// Drives a minimal IRCv3 handshake (CAP LS 302 -> NICK/USER -> 001 -> auto-JOIN).
+async fn drive_mock_ircd_handshake(
+    reader: &mut IrcFrameReader<tokio::io::ReadHalf<DuplexStream>>,
+    writer: &mut IrcFrameWriter<tokio::io::WriteHalf<DuplexStream>>,
+    expected_nick: &str,
+) {
+    let mut got_nick = false;
+    let mut got_user = false;
+    let mut cap_ended = false;
+
+    while !(got_nick && got_user && cap_ended) {
+        let msg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout during mock IRC handshake")
+            .unwrap()
+            .expect("EOF during mock IRC handshake");
+        match msg.command.as_str() {
+            "CAP" => {
+                if msg.params.first().map(String::as_str) == Some("LS") {
+                    writer
+                        .write_message(
+                            &":mock.ircd CAP * LS :server-time message-tags echo-message"
+                                .parse::<Message>()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                } else if msg.params.first().map(String::as_str) == Some("REQ") {
+                    let req = msg.params.get(1).cloned().unwrap_or_default();
+                    writer
+                        .write_message(
+                            &format!(":mock.ircd CAP * ACK :{req}")
+                                .parse::<Message>()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                } else if msg.params.first().map(String::as_str) == Some("END") {
+                    cap_ended = true;
+                }
+            }
+            "NICK" => got_nick = true,
+            "USER" => got_user = true,
+            _ => {}
+        }
+    }
+
+    writer
+        .write_message(
+            &format!(":mock.ircd 001 {expected_nick} :Welcome to MockNet")
+                .parse::<Message>()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn headless_logger_and_bot_over_unix_socket() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let xdg = test_xdg(dir.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+
+    let cfg_path = xdg.default_config_path();
+    let log_dir = xdg.data_dir.join("logs");
+    let db_path = xdg.data_dir.join("crusty.db");
+    let sock_path = xdg.runtime_dir.join("crustyd.sock");
+
+    let config_toml = format!(
+        r##"
+[ipc]
+unix_socket = "{sock}"
+
+[storage]
+db_path = "{db}"
+batch_size = 1
+flush_interval_ms = 20
+
+[logging]
+flat_files = true
+format = "jsonl"
+dir = "{logs}"
+
+[networks.mocknet]
+server = "mock.ircd"
+port = 6667
+tls = false
+nick = "crusty_bot"
+auto_connect = true
+channels = ["#bots"]
+highlights = ["urgent"]
+"##,
+        sock = sock_path.display(),
+        db = db_path.display(),
+        logs = log_dir.display(),
+    );
+    std::fs::write(&cfg_path, config_toml).unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let server_stream = connector.register_stream("mocknet").await;
+
+    // Spawn mock IRCd task
+    let ircd_task = tokio::spawn(async move {
+        let (r, w) = split(server_stream);
+        let mut reader = IrcFrameReader::new(r);
+        let mut writer = IrcFrameWriter::new(w);
+
+        drive_mock_ircd_handshake(&mut reader, &mut writer, "crusty_bot").await;
+
+        // Expect auto-JOIN #bots
+        let join_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(join_msg.command, "JOIN");
+        assert_eq!(join_msg.params[0], "#bots");
+        writer
+            .write_message(&":crusty_bot!u@h JOIN #bots".parse::<Message>().unwrap())
+            .await
+            .unwrap();
+
+        // Wait briefly for bot IPC client to subscribe, then send a highlighted message & bot trigger
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        writer
+            .write_message(
+                &"@msgid=m1;time=2026-12-11T20:00:00Z :alice!a@h PRIVMSG #bots :!ping urgent check"
+                    .parse::<Message>()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Expect bot reply `PRIVMSG #bots :pong`
+        let reply = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for bot PRIVMSG reply")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.command, "PRIVMSG");
+        assert_eq!(reply.params[0], "#bots");
+        assert_eq!(reply.params[1], "pong");
+
+        // Expect clean QUIT on daemon shutdown
+        let quit = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for QUIT")
+            .unwrap()
+            .unwrap();
+        assert_eq!(quit.command, "QUIT");
+    });
+
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("crustyd.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg.clone(), connector)
+        .await
+        .unwrap();
+
+    // Verify Unix socket has 0600 permissions
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    // Connect external bot client over Unix socket with filtered subscription
+    let mut bot = connect_unix(&sock_path).await.unwrap();
+    let hello_resp = send_rpc(
+        &mut bot,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "ping-bot".into(),
+            token: None,
+            subscriptions: Some(SubscriptionFilter {
+                networks: Some(vec!["mocknet".into()]),
+                event_kinds: Some(vec!["message.received".into()]),
+            }),
+        },
+    )
+    .await;
+    assert!(hello_resp.error.is_none());
+    let hello: SessionHelloResult = serde_json::from_value(hello_resp.result.unwrap()).unwrap();
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+
+    // Receive filtered message.received push event
+    let ev = read_next_event(&mut bot).await;
+    match ev.event {
+        IpcEvent::MessageReceived {
+            network,
+            target,
+            sender,
+            text,
+            is_highlight,
+            ..
+        } => {
+            assert_eq!(network, "mocknet");
+            assert_eq!(target, "#bots");
+            assert_eq!(sender.as_deref(), Some("alice"));
+            assert_eq!(text, "!ping urgent check");
+            assert!(is_highlight);
+        }
+        other => panic!("expected message.received, got {other:?}"),
+    }
+
+    // Bot replies via message.send RPC
+    let send_resp = send_rpc(
+        &mut bot,
+        2,
+        methods::MESSAGE_SEND,
+        &MessageSendParams {
+            network: "mocknet".into(),
+            target: "#bots".into(),
+            text: "pong".into(),
+        },
+    )
+    .await;
+    assert!(send_resp.error.is_none());
+
+    // Wait briefly for storage worker micro-batch, then verify SQLite history.fetch & history.search
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let fetch_resp = send_rpc(
+        &mut bot,
+        3,
+        methods::HISTORY_FETCH,
+        &HistoryFetchParams {
+            network: "mocknet".into(),
+            target: "#bots".into(),
+            before_id: None,
+            after_id: None,
+            before_ts_ms: None,
+            after_ts_ms: None,
+            limit: 10,
+        },
+    )
+    .await;
+    let fetched: HistoryFetchResult = serde_json::from_value(fetch_resp.result.unwrap()).unwrap();
+    assert!(fetched
+        .messages
+        .iter()
+        .any(|m| m.body == "!ping urgent check" && m.is_highlight));
+
+    let search_resp = send_rpc(
+        &mut bot,
+        4,
+        methods::HISTORY_SEARCH,
+        &HistorySearchParams {
+            query: "urgent".into(),
+            network: Some("mocknet".into()),
+            target: None,
+            sender_nick: None,
+            limit: 10,
+        },
+    )
+    .await;
+    let searched: HistorySearchResult =
+        serde_json::from_value(search_resp.result.unwrap()).unwrap();
+    assert_eq!(searched.messages.len(), 1);
+
+    // Shutdown daemon cleanly via RPC
+    let sd_resp = send_rpc(
+        &mut bot,
+        5,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert!(sd_resp.error.is_none());
+
+    daemon_task.await.unwrap();
+    ircd_task.await.unwrap();
+
+    // Verify flat-file JSONL log was flushed to disk and Unix socket was unlinked
+    assert!(!sock_path.exists());
+    let log_file = log_dir
+        .join("mocknet")
+        .join("#bots")
+        .join("2026-12-11.jsonl");
+    let log_contents = std::fs::read_to_string(&log_file).expect("expected JSONL log file");
+    assert!(log_contents.contains("!ping urgent check"));
+}
+
+#[tokio::test]
+async fn tls_ipc_auth_errors_read_marker_sync_and_hot_reload() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let xdg = test_xdg(dir.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+
+    // Generate self-signed cert for TLS 1.3 IPC
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let pin: [u8; 32] = Sha256::digest(cert.cert.der().as_ref()).into();
+    let cert_path = dir.path().join("ipc.crt");
+    let key_path = dir.path().join("ipc.key");
+    let token_path = dir.path().join("ipc.token");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&token_path, "super-secret-token\n").unwrap();
+
+    let cfg_path = xdg.default_config_path();
+    let sock_path = xdg.runtime_dir.join("crustyd.sock");
+    let db_path = xdg.data_dir.join("crusty.db");
+
+    let initial_toml = format!(
+        r#"
+[ipc]
+unix_socket = "{sock}"
+tls_listen = "127.0.0.1:0"
+tls_cert = "{cert}"
+tls_key = "{key}"
+auth_token = {{ file = "{token}" }}
+
+[storage]
+db_path = "{db}"
+"#,
+        sock = sock_path.display(),
+        cert = cert_path.display(),
+        key = key_path.display(),
+        token = token_path.display(),
+        db = db_path.display(),
+    );
+    std::fs::write(&cfg_path, &initial_toml).unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let opts = DaemonOptions {
+        config_path: cfg_path.clone(),
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: None,
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg.clone(), connector)
+        .await
+        .unwrap();
+    let tls_addr = runtime.tls_addr().unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let tls_client_cfg = IpcTlsClientConfig {
+        verify_mode: IpcTlsVerifyMode::PinnedSha256(vec![pin]),
+    };
+
+    // 1. Pre-hello rejection, version mismatch, bad token, then valid auth over TLS 1.3
+    let mut c1 = connect_tls("127.0.0.1", tls_addr.port(), &tls_client_cfg)
+        .await
+        .unwrap();
+
+    let pre_hello = send_rpc(&mut c1, 1, methods::DAEMON_STATUS, &serde_json::json!({})).await;
+    assert_eq!(pre_hello.error.unwrap().code, error_code::UNAUTHORIZED);
+
+    let bad_ver = send_rpc(
+        &mut c1,
+        2,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: "2.0".into(),
+            client_name: "c1".into(),
+            token: Some("super-secret-token".into()),
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert_eq!(bad_ver.error.unwrap().code, error_code::VERSION_MISMATCH);
+
+    let bad_tok = send_rpc(
+        &mut c1,
+        3,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "c1".into(),
+            token: Some("wrong-token".into()),
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert_eq!(bad_tok.error.unwrap().code, error_code::UNAUTHORIZED);
+
+    let ok_hello = send_rpc(
+        &mut c1,
+        4,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "c1".into(),
+            token: Some("super-secret-token".into()),
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(ok_hello.error.is_none());
+
+    // 2. Unknown network returns -32001
+    let bad_net = send_rpc(
+        &mut c1,
+        5,
+        methods::MESSAGE_SEND,
+        &MessageSendParams {
+            network: "nonexistent".into(),
+            target: "#rust".into(),
+            text: "hi".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        bad_net.error.unwrap().code,
+        error_code::NETWORK_NOT_CONNECTED
+    );
+
+    // 3. Second client receives read_marker.updated when c1 calls history.mark_read
+    let mut c2 = connect_unix(&sock_path).await.unwrap();
+    let c2_hello = send_rpc(
+        &mut c2,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "c2".into(),
+            token: Some("super-secret-token".into()),
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(c2_hello.error.is_none());
+
+    let mark_resp = send_rpc(
+        &mut c1,
+        6,
+        methods::HISTORY_MARK_READ,
+        &HistoryMarkReadParams {
+            network: "libera".into(),
+            target: "#rust".into(),
+            last_read_ts_ms: 1_765_480_000_000,
+            last_read_msg_id: Some(42),
+        },
+    )
+    .await;
+    assert!(mark_resp.error.is_none());
+
+    let synced = read_next_event(&mut c2).await;
+    assert_eq!(
+        synced.event,
+        IpcEvent::ReadMarkerUpdated {
+            network: "libera".into(),
+            target: "#rust".into(),
+            last_read_ts_ms: 1_765_480_000_000,
+            last_read_msg_id: Some(42),
+        }
+    );
+
+    // 4. Hot reload adds a new network without dropping IPC clients
+    let updated_toml = format!(
+        r#"{initial_toml}
+[networks.oftc]
+server = "irc.oftc.net"
+port = 6697
+tls = true
+nick = "crusty_user"
+auto_connect = false
+"#
+    );
+    std::fs::write(&cfg_path, updated_toml).unwrap();
+
+    let reload_resp = send_rpc(&mut c1, 7, methods::DAEMON_RELOAD, &serde_json::json!({})).await;
+    let reload: DaemonReloadResult = serde_json::from_value(reload_resp.result.unwrap()).unwrap();
+    assert!(reload.reloaded);
+
+    let list_resp = send_rpc(&mut c1, 8, methods::NETWORK_LIST, &serde_json::json!({})).await;
+    let list: NetworkListResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
+    assert_eq!(list.networks.len(), 1);
+    assert_eq!(list.networks[0].name, "oftc");
+
+    let status_resp = send_rpc(&mut c1, 9, methods::DAEMON_STATUS, &serde_json::json!({})).await;
+    let status: DaemonStatusResult = serde_json::from_value(status_resp.result.unwrap()).unwrap();
+    assert_eq!(status.active_ipc_sessions, 2);
+
+    // Shutdown cleanly
+    let _ = send_rpc(
+        &mut c1,
+        10,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    daemon_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ephemeral_daemon_auto_exits_after_last_client_disconnects() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let xdg = test_xdg(dir.path());
+    let sock_path: PathBuf = xdg.runtime_dir.join("ephemeral.sock");
+
+    let opts = DaemonOptions {
+        config_path: xdg.default_config_path(),
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: None,
+        ephemeral: true,
+        ephemeral_grace: Duration::from_millis(120),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg, Arc::new(MockIrcConnector::new()))
+        .await
+        .unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let mut client = connect_unix(&sock_path).await.unwrap();
+    let hello = send_rpc(
+        &mut client,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "crusty-tui".into(),
+            token: None,
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(hello.error.is_none());
+
+    // Detach client -> daemon should auto-exit after ~120ms grace period
+    let detach = send_rpc(
+        &mut client,
+        2,
+        methods::SESSION_DETACH,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert!(detach.error.is_none());
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(3), daemon_task)
+        .await
+        .expect("ephemeral daemon did not auto-exit in time")
+        .unwrap();
+
+    assert!(!sock_path.exists());
+}

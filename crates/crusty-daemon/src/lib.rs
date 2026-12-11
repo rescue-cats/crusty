@@ -1,16 +1,35 @@
 //! Headless background IRC daemon (`crustyd`).
 //!
-//! Boundary invariant: MUST NEVER depend on `ratatui`, `crossterm`, or any TUI crate.
+//! Owns all IRC connections (`NetworkManager`), internal fan-out (`EventBus`),
+//! ordered SQLite/flat-file persistence (`StorageWorker`), and NDJSON JSON-RPC 2.0
+//! IPC server (`IpcServer`). Strictly zero TUI dependencies.
 
-/// Returns daemon metadata summary.
+pub mod config;
+pub mod daemon;
+pub mod error;
+pub mod event_bus;
+pub mod highlight;
+pub mod ipc_server;
+pub mod network_manager;
+pub mod pid;
+pub mod storage_worker;
+
+pub use config::{DaemonConfig, LogFormat, NetworkConfig, SecretSource, XdgPaths};
+pub use daemon::{DaemonOptions, DaemonRuntime};
+pub use error::DaemonError;
+pub use event_bus::{CommandHandler, EventBus, EventConsumer};
+pub use highlight::HighlightMatcher;
+pub use network_manager::{DefaultStreamConnector, NetworkManager, StreamConnector};
+
+/// Returns the daemon banner used for diagnostics and startup logs.
+#[must_use]
 pub fn daemon_banner() -> String {
-    let (core, schema) = crusty_bouncer::bouncer_deps();
     format!(
         "crustyd v{} (ipc={}, core={}, schema={})",
         env!("CARGO_PKG_VERSION"),
         crusty_ipc::PROTOCOL_VERSION,
-        core,
-        schema,
+        crusty_core::CRATE_NAME,
+        crusty_storage::SCHEMA_VERSION,
     )
 }
 
@@ -19,8 +38,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn banner_contains_ipc_version() {
+    fn banner_contains_core_versions() {
         let banner = daemon_banner();
+        assert!(banner.contains("crustyd"));
         assert!(banner.contains("ipc=1.0"));
+        assert!(banner.contains("schema=1"));
     }
 }
