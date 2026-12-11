@@ -1,0 +1,936 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::StorageError;
+use crate::traits::StorageBackend;
+use crate::types::{
+    HistoryCursor, MessageKind, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StoredId,
+    StoredMessage, TargetKind, TargetSummary,
+};
+
+/// Current forward-only SQLite schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+
+const WORKER_CHANNEL_CAPACITY: usize = 1024;
+
+enum WorkerCmd {
+    InsertBatch {
+        msgs: Vec<NewMessage>,
+        reply: oneshot::Sender<Result<Vec<StoredId>, StorageError>>,
+    },
+    FetchHistory {
+        network: String,
+        target: String,
+        cursor: HistoryCursor,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<StoredMessage>, StorageError>>,
+    },
+    SearchMessages {
+        query: String,
+        filter: SearchFilter,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<StoredMessage>, StorageError>>,
+    },
+    GetReadMarker {
+        network: String,
+        target: String,
+        reply: oneshot::Sender<Result<Option<ReadMarker>, StorageError>>,
+    },
+    SetReadMarker {
+        marker: ReadMarker,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListTargets {
+        network: String,
+        since_ts_ms: Option<i64>,
+        reply: oneshot::Sender<Result<Vec<TargetSummary>, StorageError>>,
+    },
+    Prune {
+        policy: RetentionPolicy,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    SchemaVersion {
+        reply: oneshot::Sender<Result<u32, StorageError>>,
+    },
+}
+
+enum OpenTarget {
+    File(PathBuf),
+    Memory,
+}
+
+/// Async handle to a SQLite + FTS5 storage worker (WAL mode, forward-only migrations).
+///
+/// Cloning `SqliteStorage` is cheap and shares the same dedicated single-writer worker thread.
+#[derive(Clone)]
+pub struct SqliteStorage {
+    tx: mpsc::Sender<WorkerCmd>,
+}
+
+impl SqliteStorage {
+    /// Opens (or creates) a SQLite database at `path`, applies WAL pragmas, and runs migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        Self::spawn(OpenTarget::File(path))
+    }
+
+    /// Opens an in-memory SQLite database (`:memory:`) for fast, deterministic tests.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        Self::spawn(OpenTarget::Memory)
+    }
+
+    fn spawn(target: OpenTarget) -> Result<Self, StorageError> {
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), StorageError>>();
+        let (tx, mut rx) = mpsc::channel::<WorkerCmd>(WORKER_CHANNEL_CAPACITY);
+
+        std::thread::Builder::new()
+            .name("crusty-sqlite".into())
+            .spawn(move || {
+                let mut conn = match init_connection(target) {
+                    Ok(c) => {
+                        let _ = init_tx.send(Ok(()));
+                        c
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        WorkerCmd::InsertBatch { msgs, reply } => {
+                            let _ = reply.send(db_insert_batch(&mut conn, &msgs));
+                        }
+                        WorkerCmd::FetchHistory {
+                            network,
+                            target,
+                            cursor,
+                            limit,
+                            reply,
+                        } => {
+                            let _ = reply
+                                .send(db_fetch_history(&conn, &network, &target, cursor, limit));
+                        }
+                        WorkerCmd::SearchMessages {
+                            query,
+                            filter,
+                            limit,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_search_messages(&conn, &query, &filter, limit));
+                        }
+                        WorkerCmd::GetReadMarker {
+                            network,
+                            target,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_get_read_marker(&conn, &network, &target));
+                        }
+                        WorkerCmd::SetReadMarker { marker, reply } => {
+                            let _ = reply.send(db_set_read_marker(&mut conn, &marker));
+                        }
+                        WorkerCmd::ListTargets {
+                            network,
+                            since_ts_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_list_targets(&conn, &network, since_ts_ms));
+                        }
+                        WorkerCmd::Prune {
+                            policy,
+                            now_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(db_prune(&mut conn, &policy, now_ms));
+                        }
+                        WorkerCmd::SchemaVersion { reply } => {
+                            let _ = reply.send(db_schema_version(&conn));
+                        }
+                    }
+                }
+            })?;
+
+        init_rx.recv().map_err(|_| StorageError::WorkerClosed)??;
+        Ok(Self { tx })
+    }
+
+    /// Returns the highest applied forward-only migration version.
+    pub async fn schema_version(&self) -> Result<u32, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::SchemaVersion { reply })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+}
+
+#[async_trait]
+impl StorageBackend for SqliteStorage {
+    async fn insert_message(&self, msg: NewMessage) -> Result<StoredId, StorageError> {
+        let ids = self.insert_batch(vec![msg]).await?;
+        ids.into_iter()
+            .next()
+            .ok_or_else(|| StorageError::InvalidInput("empty batch result".into()))
+    }
+
+    async fn insert_batch(&self, msgs: Vec<NewMessage>) -> Result<Vec<StoredId>, StorageError> {
+        if msgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::InsertBatch { msgs, reply })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn fetch_history(
+        &self,
+        network: &str,
+        target: &str,
+        cursor: HistoryCursor,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::FetchHistory {
+                network: network.to_string(),
+                target: target.to_string(),
+                cursor,
+                limit,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn search_messages(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::SearchMessages {
+                query: query.to_string(),
+                filter,
+                limit,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn get_read_marker(
+        &self,
+        network: &str,
+        target: &str,
+    ) -> Result<Option<ReadMarker>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::GetReadMarker {
+                network: network.to_string(),
+                target: target.to_string(),
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn set_read_marker(&self, marker: ReadMarker) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::SetReadMarker { marker, reply })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn list_targets(
+        &self,
+        network: &str,
+        since_ts_ms: Option<i64>,
+    ) -> Result<Vec<TargetSummary>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::ListTargets {
+                network: network.to_string(),
+                since_ts_ms,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn prune(&self, policy: &RetentionPolicy, now_ms: i64) -> Result<u64, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::Prune {
+                policy: *policy,
+                now_ms,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+}
+
+fn init_connection(target: OpenTarget) -> Result<Connection, StorageError> {
+    let mut conn = match target {
+        OpenTarget::File(path) => Connection::open(path)?,
+        OpenTarget::Memory => Connection::open_in_memory()?,
+    };
+
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+
+    run_migrations(&mut conn)?;
+    Ok(conn)
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version INTEGER PRIMARY KEY,
+             applied_at_ms INTEGER NOT NULL
+         );",
+    )?;
+
+    let current = db_schema_version(conn)?;
+    let now_ms = now_utc_ms();
+
+    for &(version, sql) in MIGRATIONS {
+        if version > current {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, now_ms],
+            )?;
+            tx.commit()?;
+        }
+    }
+
+    Ok(())
+}
+
+fn now_utc_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn db_schema_version(conn: &Connection) -> Result<u32, StorageError> {
+    let ver: Option<u32> = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .flatten();
+    Ok(ver.unwrap_or(0))
+}
+
+fn upsert_network(
+    tx: &rusqlite::Transaction<'_>,
+    name: &str,
+    now_ms: i64,
+) -> Result<i64, StorageError> {
+    tx.execute(
+        "INSERT INTO networks (name, created_at_ms) VALUES (?1, ?2)
+         ON CONFLICT(name) DO NOTHING",
+        params![name, now_ms],
+    )?;
+    let id: i64 = tx.query_row(
+        "SELECT id FROM networks WHERE name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(id)
+}
+
+fn upsert_target(
+    tx: &rusqlite::Transaction<'_>,
+    network_id: i64,
+    name: &str,
+    display_name: &str,
+    kind: TargetKind,
+) -> Result<i64, StorageError> {
+    tx.execute(
+        "INSERT INTO targets (network_id, name, display_name, kind)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(network_id, name) DO UPDATE SET display_name = excluded.display_name",
+        params![network_id, name, display_name, kind.as_str()],
+    )?;
+    let id: i64 = tx.query_row(
+        "SELECT id FROM targets WHERE network_id = ?1 AND name = ?2",
+        params![network_id, name],
+        |r| r.get(0),
+    )?;
+    Ok(id)
+}
+
+fn db_insert_batch(
+    conn: &mut Connection,
+    msgs: &[NewMessage],
+) -> Result<Vec<StoredId>, StorageError> {
+    let tx = conn.transaction()?;
+    let now_ms = now_utc_ms();
+    let mut ids = Vec::with_capacity(msgs.len());
+
+    for msg in msgs {
+        let net_id = upsert_network(&tx, &msg.network, now_ms)?;
+        let target_id = upsert_target(
+            &tx,
+            net_id,
+            &msg.target,
+            &msg.target_display,
+            msg.target_kind,
+        )?;
+        let tags_json = if msg.tags.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&msg.tags)?)
+        };
+
+        tx.execute(
+            "INSERT INTO messages (
+                network_id, target_id, ts_ms, msgid, kind,
+                sender_nick, sender_mask, account, body, tags_json, is_highlight
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                net_id,
+                target_id,
+                msg.ts_ms,
+                msg.msgid,
+                msg.kind.as_str(),
+                msg.sender_nick,
+                msg.sender_mask,
+                msg.account,
+                msg.body,
+                tags_json,
+                i64::from(msg.is_highlight),
+            ],
+        )?;
+        let row_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE targets SET last_message_id = ?1 WHERE id = ?2",
+            params![row_id, target_id],
+        )?;
+        ids.push(StoredId(row_id));
+    }
+
+    tx.commit()?;
+    Ok(ids)
+}
+
+fn row_to_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let id: i64 = row.get(0)?;
+    let network: String = row.get(1)?;
+    let target: String = row.get(2)?;
+    let target_display: String = row.get(3)?;
+    let target_kind_str: String = row.get(4)?;
+    let ts_ms: i64 = row.get(5)?;
+    let msgid: Option<String> = row.get(6)?;
+    let kind_str: String = row.get(7)?;
+    let sender_nick: Option<String> = row.get(8)?;
+    let sender_mask: Option<String> = row.get(9)?;
+    let account: Option<String> = row.get(10)?;
+    let body: String = row.get(11)?;
+    let tags_json: Option<String> = row.get(12)?;
+    let is_highlight: i64 = row.get(13)?;
+
+    let target_kind = TargetKind::from_str(&target_kind_str).unwrap_or(TargetKind::Channel);
+    let kind = MessageKind::from_str(&kind_str).unwrap_or(MessageKind::Privmsg);
+    let tags: BTreeMap<String, Option<String>> = tags_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    Ok(StoredMessage {
+        id: StoredId(id),
+        network,
+        target,
+        target_display,
+        target_kind,
+        ts_ms,
+        msgid,
+        kind,
+        sender_nick,
+        sender_mask,
+        account,
+        body,
+        tags,
+        is_highlight: is_highlight != 0,
+    })
+}
+
+const SELECT_MESSAGE_COLUMNS: &str = "
+    m.id, n.name, t.name, t.display_name, t.kind,
+    m.ts_ms, m.msgid, m.kind, m.sender_nick, m.sender_mask,
+    m.account, m.body, m.tags_json, m.is_highlight
+";
+
+fn db_fetch_history(
+    conn: &Connection,
+    network: &str,
+    target: &str,
+    cursor: HistoryCursor,
+    limit: usize,
+) -> Result<Vec<StoredMessage>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let lim = limit as i64;
+
+    let (sql, reverse_result) = match cursor {
+        HistoryCursor::Latest => (
+            format!(
+                "SELECT {SELECT_MESSAGE_COLUMNS}
+                 FROM messages m
+                 JOIN networks n ON n.id = m.network_id
+                 JOIN targets t ON t.id = m.target_id
+                 WHERE n.name = ?1 AND t.name = ?2
+                 ORDER BY m.ts_ms DESC, m.id DESC
+                 LIMIT ?3"
+            ),
+            true,
+        ),
+        HistoryCursor::BeforeId(_) => (
+            format!(
+                "SELECT {SELECT_MESSAGE_COLUMNS}
+                 FROM messages m
+                 JOIN networks n ON n.id = m.network_id
+                 JOIN targets t ON t.id = m.target_id
+                 WHERE n.name = ?1 AND t.name = ?2 AND m.id < ?3
+                 ORDER BY m.id DESC
+                 LIMIT ?4"
+            ),
+            true,
+        ),
+        HistoryCursor::AfterId(_) => (
+            format!(
+                "SELECT {SELECT_MESSAGE_COLUMNS}
+                 FROM messages m
+                 JOIN networks n ON n.id = m.network_id
+                 JOIN targets t ON t.id = m.target_id
+                 WHERE n.name = ?1 AND t.name = ?2 AND m.id > ?3
+                 ORDER BY m.id ASC
+                 LIMIT ?4"
+            ),
+            false,
+        ),
+        HistoryCursor::BeforeTsMs(_) => (
+            format!(
+                "SELECT {SELECT_MESSAGE_COLUMNS}
+                 FROM messages m
+                 JOIN networks n ON n.id = m.network_id
+                 JOIN targets t ON t.id = m.target_id
+                 WHERE n.name = ?1 AND t.name = ?2 AND m.ts_ms < ?3
+                 ORDER BY m.ts_ms DESC, m.id DESC
+                 LIMIT ?4"
+            ),
+            true,
+        ),
+        HistoryCursor::AfterTsMs(_) => (
+            format!(
+                "SELECT {SELECT_MESSAGE_COLUMNS}
+                 FROM messages m
+                 JOIN networks n ON n.id = m.network_id
+                 JOIN targets t ON t.id = m.target_id
+                 WHERE n.name = ?1 AND t.name = ?2 AND m.ts_ms > ?3
+                 ORDER BY m.ts_ms ASC, m.id ASC
+                 LIMIT ?4"
+            ),
+            false,
+        ),
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = match cursor {
+        HistoryCursor::Latest => stmt
+            .query_map(params![network, target, lim], row_to_stored_message)?
+            .collect::<Result<Vec<_>, _>>()?,
+        HistoryCursor::BeforeId(id) | HistoryCursor::AfterId(id) => stmt
+            .query_map(params![network, target, id, lim], row_to_stored_message)?
+            .collect::<Result<Vec<_>, _>>()?,
+        HistoryCursor::BeforeTsMs(ts) | HistoryCursor::AfterTsMs(ts) => stmt
+            .query_map(params![network, target, ts, lim], row_to_stored_message)?
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+
+    if reverse_result {
+        rows.reverse();
+    }
+    Ok(rows)
+}
+
+fn db_search_messages(
+    conn: &Connection,
+    query: &str,
+    filter: &SearchFilter,
+    limit: usize,
+) -> Result<Vec<StoredMessage>, StorageError> {
+    if query.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut sql = format!(
+        "SELECT {SELECT_MESSAGE_COLUMNS}
+         FROM messages_fts f
+         JOIN messages m ON m.id = f.rowid
+         JOIN networks n ON n.id = m.network_id
+         JOIN targets t ON t.id = m.target_id
+         WHERE messages_fts MATCH ?1"
+    );
+
+    let mut bind_values: Vec<rusqlite::types::Value> = vec![query.to_string().into()];
+
+    if let Some(ref net) = filter.network {
+        bind_values.push(net.clone().into());
+        sql.push_str(&format!(" AND n.name = ?{}", bind_values.len()));
+    }
+    if let Some(ref target) = filter.target {
+        bind_values.push(target.clone().into());
+        sql.push_str(&format!(" AND t.name = ?{}", bind_values.len()));
+    }
+    if let Some(ref sender) = filter.sender_nick {
+        bind_values.push(sender.clone().into());
+        sql.push_str(&format!(" AND m.sender_nick = ?{}", bind_values.len()));
+    }
+    if let Some(since) = filter.since_ts_ms {
+        bind_values.push(since.into());
+        sql.push_str(&format!(" AND m.ts_ms >= ?{}", bind_values.len()));
+    }
+    if let Some(until) = filter.until_ts_ms {
+        bind_values.push(until.into());
+        sql.push_str(&format!(" AND m.ts_ms <= ?{}", bind_values.len()));
+    }
+
+    bind_values.push((limit as i64).into());
+    sql.push_str(&format!(
+        " ORDER BY m.ts_ms DESC, m.id DESC LIMIT ?{}",
+        bind_values.len()
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), row_to_stored_message)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn db_get_read_marker(
+    conn: &Connection,
+    network: &str,
+    target: &str,
+) -> Result<Option<ReadMarker>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT rm.last_read_ts_ms, rm.last_read_msg_id, rm.updated_at_ms
+             FROM read_markers rm
+             JOIN networks n ON n.id = rm.network_id
+             JOIN targets t ON t.id = rm.target_id
+             WHERE n.name = ?1 AND t.name = ?2",
+            params![network, target],
+            |r| {
+                let last_read_ts_ms: i64 = r.get(0)?;
+                let last_read_msg_id: Option<i64> = r.get(1)?;
+                let updated_at_ms: i64 = r.get(2)?;
+                Ok(ReadMarker {
+                    network: network.to_string(),
+                    target: target.to_string(),
+                    last_read_ts_ms,
+                    last_read_msg_id: last_read_msg_id.map(StoredId),
+                    updated_at_ms,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn db_set_read_marker(conn: &mut Connection, marker: &ReadMarker) -> Result<(), StorageError> {
+    let tx = conn.transaction()?;
+    let now_ms = now_utc_ms();
+    let net_id = upsert_network(&tx, &marker.network, now_ms)?;
+    let target_id = upsert_target(
+        &tx,
+        net_id,
+        &marker.target,
+        &marker.target,
+        TargetKind::Channel,
+    )?;
+
+    tx.execute(
+        "INSERT INTO read_markers (
+            network_id, target_id, last_read_ts_ms, last_read_msg_id, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(network_id, target_id) DO UPDATE SET
+            last_read_ts_ms = excluded.last_read_ts_ms,
+            last_read_msg_id = excluded.last_read_msg_id,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            net_id,
+            target_id,
+            marker.last_read_ts_ms,
+            marker.last_read_msg_id.map(|id| id.0),
+            marker.updated_at_ms,
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn db_list_targets(
+    conn: &Connection,
+    network: &str,
+    since_ts_ms: Option<i64>,
+) -> Result<Vec<TargetSummary>, StorageError> {
+    let sql = "
+        SELECT n.name, t.name, t.display_name, t.kind, t.last_message_id, m.ts_ms
+        FROM targets t
+        JOIN networks n ON n.id = t.network_id
+        LEFT JOIN messages m ON m.id = t.last_message_id
+        WHERE n.name = ?1
+          AND (?2 IS NULL OR COALESCE(m.ts_ms, 0) >= ?2)
+        ORDER BY COALESCE(m.ts_ms, 0) DESC, t.name ASC
+    ";
+
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![network, since_ts_ms], |r| {
+            let net: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let display_name: String = r.get(2)?;
+            let kind_str: String = r.get(3)?;
+            let last_id: Option<i64> = r.get(4)?;
+            let last_ts: Option<i64> = r.get(5)?;
+            Ok(TargetSummary {
+                network: net,
+                name,
+                display_name,
+                kind: TargetKind::from_str(&kind_str).unwrap_or(TargetKind::Channel),
+                last_message_id: last_id.map(StoredId),
+                last_message_ts_ms: last_ts,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn db_prune(
+    conn: &mut Connection,
+    policy: &RetentionPolicy,
+    now_ms: i64,
+) -> Result<u64, StorageError> {
+    let tx = conn.transaction()?;
+    let mut deleted: u64 = 0;
+
+    if let Some(days) = policy.max_age_days {
+        let cutoff_ms = now_ms.saturating_sub(i64::from(days) * 86_400_000);
+        let n = tx.execute("DELETE FROM messages WHERE ts_ms < ?1", params![cutoff_ms])?;
+        deleted += n as u64;
+    }
+
+    if let Some(max_per_target) = policy.max_messages_per_target {
+        let target_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM targets")?;
+            let mapped = stmt.query_map([], |r| r.get(0))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        for tid in target_ids {
+            let n = tx.execute(
+                "DELETE FROM messages
+                 WHERE target_id = ?1
+                   AND id NOT IN (
+                       SELECT id FROM messages
+                       WHERE target_id = ?1
+                       ORDER BY ts_ms DESC, id DESC
+                       LIMIT ?2
+                   )",
+                params![tid, max_per_target as i64],
+            )?;
+            deleted += n as u64;
+        }
+    }
+
+    tx.commit()?;
+    Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_msg(target: &str, ts_ms: i64, sender: &str, body: &str) -> NewMessage {
+        NewMessage {
+            network: "libera".into(),
+            target: target.to_ascii_lowercase(),
+            target_display: target.into(),
+            target_kind: TargetKind::Channel,
+            ts_ms,
+            msgid: Some(format!("m-{ts_ms}")),
+            kind: MessageKind::Privmsg,
+            sender_nick: Some(sender.into()),
+            sender_mask: Some(format!("{sender}!u@h")),
+            account: Some(sender.into()),
+            body: body.into(),
+            tags: BTreeMap::new(),
+            is_highlight: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_insert_history_fts_read_marker_targets_and_prune() {
+        let db = SqliteStorage::open_in_memory().expect("open in-memory");
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+
+        let ids = db
+            .insert_batch(vec![
+                sample_msg("#Rust", 1_000, "alice", "hello rust world"),
+                sample_msg("#Rust", 2_000, "bob", "async tokio irc client"),
+                sample_msg("#Rust", 3_000, "alice", "sqlite fts5 full text search"),
+                sample_msg("#Linux", 4_000, "carol", "alpine musl static binary"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 4);
+
+        // Latest pagination (chronological order)
+        let latest = db
+            .fetch_history("libera", "#rust", HistoryCursor::Latest, 2)
+            .await
+            .unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].ts_ms, 2_000);
+        assert_eq!(latest[1].ts_ms, 3_000);
+
+        // BeforeId pagination
+        let older = db
+            .fetch_history("libera", "#rust", HistoryCursor::BeforeId(ids[1].0), 10)
+            .await
+            .unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].body, "hello rust world");
+
+        // AfterTsMs pagination
+        let newer = db
+            .fetch_history("libera", "#rust", HistoryCursor::AfterTsMs(1_500), 10)
+            .await
+            .unwrap();
+        assert_eq!(newer.len(), 2);
+
+        // FTS5 search with filter
+        let hits = db
+            .search_messages(
+                "fts5",
+                SearchFilter {
+                    network: Some("libera".into()),
+                    target: Some("#rust".into()),
+                    ..SearchFilter::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].sender_nick.as_deref(), Some("alice"));
+
+        // Read markers
+        assert!(db
+            .get_read_marker("libera", "#rust")
+            .await
+            .unwrap()
+            .is_none());
+        db.set_read_marker(ReadMarker {
+            network: "libera".into(),
+            target: "#rust".into(),
+            last_read_ts_ms: 3_000,
+            last_read_msg_id: Some(ids[2]),
+            updated_at_ms: 5_000,
+        })
+        .await
+        .unwrap();
+        let rm = db
+            .get_read_marker("libera", "#rust")
+            .await
+            .unwrap()
+            .expect("marker saved");
+        assert_eq!(rm.last_read_ts_ms, 3_000);
+        assert_eq!(rm.last_read_msg_id, Some(ids[2]));
+
+        // List targets with since_ts_ms filter
+        let targets = db.list_targets("libera", Some(3_500)).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "#linux");
+
+        // Prune to max 1 message per target and verify FTS5 stays synchronized
+        let pruned = db
+            .prune(
+                &RetentionPolicy {
+                    max_age_days: None,
+                    max_messages_per_target: Some(1),
+                },
+                10_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pruned, 2);
+
+        let after_prune = db
+            .search_messages("tokio", SearchFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(after_prune.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_file_persistence_and_idempotent_migrations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("crusty.db");
+
+        {
+            let db = SqliteStorage::open(&db_path).unwrap();
+            db.insert_message(sample_msg("#general", 1_000, "alice", "persisted"))
+                .await
+                .unwrap();
+        }
+
+        // Reopen existing DB: migrations must be idempotent and data intact.
+        let db2 = SqliteStorage::open(&db_path).unwrap();
+        assert_eq!(db2.schema_version().await.unwrap(), SCHEMA_VERSION);
+        let hist = db2
+            .fetch_history("libera", "#general", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].body, "persisted");
+    }
+}

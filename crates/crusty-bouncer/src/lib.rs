@@ -11,6 +11,9 @@ mod tests {
 
     #[test]
     fn wiring() {
-        assert_eq!(bouncer_deps(), ("crusty-core", 0));
+        assert_eq!(
+            bouncer_deps(),
+            ("crusty-core", crusty_storage::SCHEMA_VERSION)
+        );
     }
 }
