@@ -16,8 +16,12 @@ use crate::state::{AppState, TabCompletionState};
 pub enum CommandOutcome {
     /// Send a JSON-RPC request (`method`, `params`) to `crustyd`.
     Rpc { method: String, params: Value },
-    /// Open/switch to a local query buffer (e.g. `/query alice`).
-    OpenQuery { network: String, target: String },
+    /// Open/switch to a local query buffer (e.g. `/query alice [message]`).
+    OpenQuery {
+        network: String,
+        target: String,
+        initial_message: Option<String>,
+    },
     /// Clear the active buffer's in-memory scrollback (`/clear`).
     ClearBuffer,
     /// Detach TUI from `crustyd` (`/detach`).
@@ -61,7 +65,11 @@ impl CommandRegistry {
                 "/msg <target> <text>",
                 "Send a private or channel message",
             ),
-            ("query", "/query <nick>", "Open a direct message buffer"),
+            (
+                "query",
+                "/query <nick> [message]",
+                "Open a direct message buffer",
+            ),
             ("me", "/me <action>", "Send a CTCP ACTION message"),
             ("notice", "/notice <target> <text>", "Send a NOTICE message"),
             (
@@ -248,23 +256,37 @@ impl CommandRegistry {
                 let (target, text) = rest
                     .split_once(char::is_whitespace)
                     .ok_or_else(|| TuiError::Command("usage: /msg <target> <text>".into()))?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(TuiError::Command("usage: /msg <target> <text>".into()));
+                }
                 rpc(
                     methods::MESSAGE_SEND,
                     MessageSendParams {
                         network,
                         target: target.to_string(),
-                        text: text.trim().to_string(),
+                        text: text.to_string(),
                     },
                 )
             }
             "query" => {
                 let network = require_network(state)?;
-                let target = rest
-                    .split_whitespace()
-                    .next()
-                    .ok_or_else(|| TuiError::Command("usage: /query <nick>".into()))?
-                    .to_string();
-                Ok(CommandOutcome::OpenQuery { network, target })
+                let (target, initial_message) = match rest.split_once(char::is_whitespace) {
+                    Some((t, msg)) => {
+                        let trimmed = msg.trim();
+                        (
+                            t.to_string(),
+                            (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                        )
+                    }
+                    None if !rest.is_empty() => (rest.to_string(), None),
+                    _ => return Err(TuiError::Command("usage: /query <nick> [message]".into())),
+                };
+                Ok(CommandOutcome::OpenQuery {
+                    network,
+                    target,
+                    initial_message,
+                })
             }
             "me" => {
                 let (network, target) = require_chat_target(state)?;
@@ -285,12 +307,16 @@ impl CommandRegistry {
                 let (target, text) = rest
                     .split_once(char::is_whitespace)
                     .ok_or_else(|| TuiError::Command("usage: /notice <target> <text>".into()))?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(TuiError::Command("usage: /notice <target> <text>".into()));
+                }
                 rpc(
                     methods::MESSAGE_NOTICE,
                     MessageNoticeParams {
                         network,
                         target: target.to_string(),
-                        text: text.trim().to_string(),
+                        text: text.to_string(),
                     },
                 )
             }
@@ -350,7 +376,7 @@ impl CommandRegistry {
                 let channel = if let Some(ch) = rest.split_whitespace().next() {
                     ch.to_string()
                 } else {
-                    require_chat_target(state)?.1
+                    require_channel_target(state)?.1
                 };
                 rpc(
                     methods::MESSAGE_RAW,
@@ -361,7 +387,7 @@ impl CommandRegistry {
                 )
             }
             "topic" => {
-                let (network, channel) = require_chat_target(state)?;
+                let (network, channel) = require_channel_target(state)?;
                 let topic = if rest.is_empty() {
                     None
                 } else {
@@ -431,7 +457,7 @@ impl CommandRegistry {
                 }
             }
             "kick" => {
-                let (network, channel) = require_chat_target(state)?;
+                let (network, channel) = require_channel_target(state)?;
                 let (nick, reason) = match rest.split_once(char::is_whitespace) {
                     Some((n, r)) => (n, Some(r.trim())),
                     None if !rest.is_empty() => (rest, None),
@@ -444,7 +470,7 @@ impl CommandRegistry {
                 rpc(methods::MESSAGE_RAW, MessageRawParams { network, line })
             }
             "ban" => {
-                let (network, channel) = require_chat_target(state)?;
+                let (network, channel) = require_channel_target(state)?;
                 let mask = rest
                     .split_whitespace()
                     .next()
@@ -740,6 +766,23 @@ fn require_chat_target(state: &AppState) -> Result<(String, String), TuiError> {
         .map(|b| b.display_name.clone())
         .unwrap_or_else(|| id.target.clone());
     Ok((id.network.clone(), display))
+}
+
+fn require_channel_target(state: &AppState) -> Result<(String, String), TuiError> {
+    let id = state
+        .active_buffer
+        .as_ref()
+        .ok_or_else(|| TuiError::Command("no active buffer".into()))?;
+    let buf = state
+        .buffers
+        .get(id)
+        .ok_or_else(|| TuiError::Command("no active buffer".into()))?;
+    if buf.kind != crate::state::BufferKind::Channel {
+        return Err(TuiError::Command(
+            "this command requires an active channel buffer".into(),
+        ));
+    }
+    Ok((id.network.clone(), buf.display_name.clone()))
 }
 
 #[cfg(test)]

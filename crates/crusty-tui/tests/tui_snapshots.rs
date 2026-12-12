@@ -713,3 +713,71 @@ async fn scroll_up_clamps_to_max_scroll_and_fetches_at_top() {
     drop(client);
     server_task.await.unwrap();
 }
+
+#[test]
+fn unread_divider_next_unread_collapse_narrow_focus_and_query_msg() {
+    let mut state = sample_state();
+    let rust_id = BufferId::new("libera", "#rust");
+    let bob_id = BufferId::new("libera", "bob");
+
+    // Incoming message on inactive buffer (bob) sets unread_count + last_read_index
+    state.select_buffer(rust_id.clone());
+    state.ensure_buffer("libera", "bob");
+    state.buffers.get_mut(&bob_id).unwrap().mark_read();
+    state.apply_event(EventEnvelope {
+        seq: 50,
+        ts: "2026-12-12T10:00:00Z".into(),
+        event: IpcEvent::MessageReceived {
+            network: "libera".into(),
+            target: "bob".into(),
+            sender: Some("bob".into()),
+            kind: "privmsg".into(),
+            text: "ping me!".into(),
+            msgid: None,
+            server_time: None,
+            tags: BTreeMap::new(),
+            is_highlight: true,
+            is_echo: false,
+        },
+    });
+    assert!(state.buffers[&bob_id].has_highlight);
+    assert!(state.buffers[&bob_id].last_read_index.is_some());
+
+    // next_unread_buffer jumps to highlighted buffer and preserves last_read_index for divider
+    assert!(state.next_unread_buffer());
+    assert_eq!(state.active_buffer.as_ref(), Some(&bob_id));
+    assert_eq!(state.buffers[&bob_id].unread_count, 0);
+    assert!(state.buffers[&bob_id].last_read_index.is_some());
+
+    // Leaving the buffer clears its last_read_index
+    state.select_buffer(rust_id.clone());
+    assert!(state.buffers[&bob_id].last_read_index.is_none());
+
+    // Narrow terminal (80 cols < default nicklist_min_width 100) excludes Nicklist from focus
+    let _ = render_to_string(&state, 80, 20);
+    assert!(!state.visible_panes().contains(&FocusedPane::Nicklist));
+
+    // Toggle collapse network collapses libera and selects its server buffer
+    state.toggle_collapse_active_network();
+    assert!(state.networks["libera"].collapsed);
+    assert_eq!(
+        state.active_buffer.as_ref(),
+        Some(&BufferId::server("libera"))
+    );
+
+    // /query <nick> <msg> parses initial_message, and /topic is rejected in DM
+    let reg = CommandRegistry::with_defaults();
+    state.select_buffer(bob_id);
+    assert!(reg.parse_input("/topic new", &state).is_err());
+    match reg.parse_input("/query alice hello there", &state).unwrap() {
+        crusty_tui::commands::CommandOutcome::OpenQuery {
+            target,
+            initial_message,
+            ..
+        } => {
+            assert_eq!(target, "alice");
+            assert_eq!(initial_message.as_deref(), Some("hello there"));
+        }
+        other => panic!("expected OpenQuery, got {other:?}"),
+    }
+}

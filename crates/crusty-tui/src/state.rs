@@ -10,6 +10,7 @@ use crusty_ipc::{
 use crate::config::LayoutConfig;
 
 const MAX_INPUT_HISTORY: usize = 200;
+const MAX_BUFFER_MESSAGES: usize = 5_000;
 
 /// Unique identifier for a chat buffer in `AppState`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -135,6 +136,13 @@ impl BufferState {
             }
         }
         self.messages.push(msg);
+        // Bound in-memory scrollback when anchored at the bottom to prevent unbounded RAM growth.
+        if self.scroll_offset == 0 && self.messages.len() > MAX_BUFFER_MESSAGES {
+            let excess = self.messages.len() - MAX_BUFFER_MESSAGES;
+            self.messages.drain(0..excess);
+            self.last_read_index = self.last_read_index.and_then(|idx| idx.checked_sub(excess));
+            self.history_exhausted = false;
+        }
     }
 
     pub fn prepend_history(&mut self, rows: Vec<HistoryMessageDto>, requested: usize) {
@@ -207,6 +215,13 @@ impl BufferState {
         self.unread_count = 0;
         self.has_highlight = false;
         self.last_read_index = None;
+    }
+
+    /// Clears unread/highlight badges when entering a buffer while keeping `last_read_index`
+    /// visible so the `──── unread ────` divider renders until the user leaves or interacts.
+    pub fn clear_unread_badges(&mut self) {
+        self.unread_count = 0;
+        self.has_highlight = false;
     }
 
     fn record_recent_nick(&mut self, nick: &str) {
@@ -425,6 +440,8 @@ pub struct AppState {
     pub status_notice: Option<String>,
     /// Optional auto-clear deadline for transient status notices.
     pub status_notice_expires_at: Option<Instant>,
+    /// Last rendered terminal width (used by `visible_panes` to avoid focusing hidden panes).
+    pub last_terminal_width: Cell<u16>,
     pub last_seq: u64,
     pub should_quit: bool,
     pub should_detach: bool,
@@ -444,6 +461,7 @@ impl AppState {
             input: InputState::default(),
             status_notice: None,
             status_notice_expires_at: None,
+            last_terminal_width: Cell::new(120),
             last_seq: 0,
             should_quit: false,
             should_detach: false,
@@ -622,6 +640,7 @@ impl AppState {
                     }
                 } else if let Some(buf) = self.buffers.get_mut(&id) {
                     buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                    buf.clamp_selected_nick();
                     let is_active = self.active_buffer.as_ref() == Some(&id);
                     let suffix = reason
                         .as_deref()
@@ -654,6 +673,7 @@ impl AppState {
                 let is_active = self.active_buffer.as_ref() == Some(&id);
                 if let Some(buf) = self.buffers.get_mut(&id) {
                     buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                    buf.clamp_selected_nick();
                     buf.push_message(
                         DisplayMessage {
                             id: None,
@@ -806,10 +826,37 @@ impl AppState {
                     }
                 }
             }
-            IpcEvent::UserQuit { network, nick, .. } => {
+            IpcEvent::UserQuit {
+                network,
+                nick,
+                reason,
+            } => {
+                let suffix = reason
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let active = self.active_buffer.clone();
                 for (id, buf) in &mut self.buffers {
                     if id.network == network {
+                        let before = buf.members.len();
                         buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
+                        if buf.members.len() < before {
+                            buf.clamp_selected_nick();
+                            let is_active = active.as_ref() == Some(id);
+                            buf.push_message(
+                                DisplayMessage {
+                                    id: None,
+                                    ts_ms,
+                                    sender: Some(nick.clone()),
+                                    kind: "quit".into(),
+                                    text: format!("{nick} quit{suffix}"),
+                                    is_highlight: false,
+                                    is_echo: false,
+                                },
+                                is_active,
+                            );
+                        }
                     }
                 }
             }
@@ -973,14 +1020,62 @@ impl AppState {
     }
 
     pub fn select_buffer(&mut self, id: BufferId) {
+        if let Some(prev_id) = self.active_buffer.clone() {
+            if prev_id != id {
+                if let Some(prev_buf) = self.buffers.get_mut(&prev_id) {
+                    prev_buf.mark_read();
+                }
+            }
+        }
         self.active_buffer = Some(id.clone());
         if let Some(buf) = self.buffers.get_mut(&id) {
-            buf.mark_read();
+            buf.clear_unread_badges();
         }
         if self.status_notice_expires_at.is_some() {
             self.clear_notice();
         }
         self.normalize_focus();
+    }
+
+    /// Jumps to the next buffer with highlights (highest priority) or unread messages.
+    pub fn next_unread_buffer(&mut self) -> bool {
+        let list = self.ordered_buffers();
+        if list.is_empty() {
+            return false;
+        }
+        let start = self
+            .active_buffer
+            .as_ref()
+            .and_then(|cur| list.iter().position(|id| id == cur))
+            .map(|i| (i + 1) % list.len())
+            .unwrap_or(0);
+
+        let mut rotated = (0..list.len()).map(|offset| &list[(start + offset) % list.len()]);
+        if let Some(target) = rotated
+            .clone()
+            .find(|id| self.buffers.get(*id).is_some_and(|b| b.has_highlight))
+            .or_else(|| {
+                rotated.find(|id| self.buffers.get(*id).is_some_and(|b| b.unread_count > 0))
+            })
+            .cloned()
+        {
+            self.select_buffer(target);
+            return true;
+        }
+        false
+    }
+
+    /// Toggles collapsed state for the active buffer's network in the buffer tree.
+    pub fn toggle_collapse_active_network(&mut self) {
+        let Some(net_name) = self.active_buffer.as_ref().map(|id| id.network.clone()) else {
+            return;
+        };
+        if let Some(net) = self.networks.get_mut(&net_name) {
+            net.collapsed = !net.collapsed;
+            if net.collapsed {
+                self.select_buffer(BufferId::server(&net_name));
+            }
+        }
     }
 
     /// Sets a transient status bar notice that auto-clears after `ttl`.
@@ -1015,12 +1110,14 @@ impl AppState {
     /// Returns the ordered list of currently navigable panes (`BufferTree`, `Chat`, `Nicklist`).
     #[must_use]
     pub fn visible_panes(&self) -> Vec<FocusedPane> {
+        let term_w = self.last_terminal_width.get();
         let mut panes = Vec::with_capacity(3);
-        if self.layout.show_buffer_tree {
+        if self.layout.show_buffer_tree && term_w >= 40 {
             panes.push(FocusedPane::BufferTree);
         }
         panes.push(FocusedPane::Chat);
         if self.layout.show_nicklist
+            && term_w >= self.layout.nicklist_min_width
             && self
                 .current_buffer()
                 .is_some_and(|b| b.kind == BufferKind::Channel)
@@ -1102,9 +1199,10 @@ impl AppState {
     }
 
     pub fn push_local_system_message(&mut self, text: impl Into<String>) {
+        let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         let msg = DisplayMessage {
             id: None,
-            ts_ms: 0,
+            ts_ms: now_ms,
             sender: None,
             kind: "system".into(),
             text: text.into(),
@@ -1114,7 +1212,7 @@ impl AppState {
         if let Some(buf) = self.current_buffer_mut() {
             buf.push_message(msg, true);
         } else {
-            self.status_notice = Some(msg.text);
+            self.set_persistent_notice(msg.text);
         }
     }
 
