@@ -555,6 +555,14 @@ pub enum IpcEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_read_msg_id: Option<i64>,
     },
+    #[serde(rename = "server.reply")]
+    ServerReply {
+        network: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        code: String,
+        text: String,
+    },
     #[serde(rename = "stream.lagged")]
     StreamLagged { dropped_count: u64 },
 }
@@ -576,6 +584,7 @@ impl IpcEvent {
             Self::UserAway { .. } => "user.away",
             Self::UserAccount { .. } => "user.account",
             Self::ReadMarkerUpdated { .. } => "read_marker.updated",
+            Self::ServerReply { .. } => "server.reply",
             Self::StreamLagged { .. } => "stream.lagged",
         }
     }
@@ -595,7 +604,8 @@ impl IpcEvent {
             | Self::UserQuit { network, .. }
             | Self::UserAway { network, .. }
             | Self::UserAccount { network, .. }
-            | Self::ReadMarkerUpdated { network, .. } => Some(network),
+            | Self::ReadMarkerUpdated { network, .. }
+            | Self::ServerReply { network, .. } => Some(network),
             Self::StreamLagged { .. } => None,
         }
     }

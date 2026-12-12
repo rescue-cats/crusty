@@ -620,7 +620,7 @@ async fn dispatch_rpc_inner(
                 .send_message(
                     &p.network,
                     Message::new("WHOIS", vec![p.nick]),
-                    Priority::Background,
+                    Priority::Interactive,
                 )
                 .await
                 .map_err(|e| e.to_rpc_error())?;

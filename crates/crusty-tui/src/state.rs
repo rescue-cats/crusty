@@ -222,6 +222,7 @@ pub struct NetworkView {
     pub server: String,
     pub port: u16,
     pub tls: bool,
+    pub away: bool,
     pub collapsed: bool,
 }
 
@@ -444,6 +445,7 @@ impl AppState {
                 server: String::new(),
                 port: 6697,
                 tls: true,
+                away: false,
                 collapsed: false,
             })
     }
@@ -517,6 +519,9 @@ impl AppState {
                     view.nick = nick;
                 }
                 if phase == ConnectionPhaseDto::Disconnected {
+                    if let Some(net) = self.networks.get_mut(&network) {
+                        net.away = false;
+                    }
                     for (id, buf) in &mut self.buffers {
                         if id.network == network {
                             buf.members.clear();
@@ -741,6 +746,27 @@ impl AppState {
                     if let Some(net) = self.networks.get_mut(&network) {
                         net.nick = new_nick.clone();
                     }
+                    let target_id = self
+                        .active_buffer
+                        .as_ref()
+                        .filter(|id| id.network == network)
+                        .cloned()
+                        .unwrap_or_else(|| BufferId::server(&network));
+                    let is_active = self.active_buffer.as_ref() == Some(&target_id);
+                    if let Some(buf) = self.buffers.get_mut(&target_id) {
+                        buf.push_message(
+                            DisplayMessage {
+                                id: None,
+                                ts_ms,
+                                sender: None,
+                                kind: "system".into(),
+                                text: format!("You are now known as {new_nick}"),
+                                is_highlight: false,
+                                is_echo: true,
+                            },
+                            is_active,
+                        );
+                    }
                 }
                 for (id, buf) in &mut self.buffers {
                     if id.network == network {
@@ -800,6 +826,59 @@ impl AppState {
                 let id = BufferId::new(&network, &target);
                 if let Some(buf) = self.buffers.get_mut(&id) {
                     buf.mark_read();
+                }
+            }
+            IpcEvent::ServerReply {
+                network,
+                target,
+                code,
+                text,
+            } => {
+                self.ensure_network(&network);
+                if code == "306" {
+                    if let Some(net) = self.networks.get_mut(&network) {
+                        net.away = true;
+                    }
+                } else if code == "305" {
+                    if let Some(net) = self.networks.get_mut(&network) {
+                        net.away = false;
+                    }
+                }
+                let target_id = match target.as_deref() {
+                    Some(BufferId::SERVER_TARGET) => BufferId::server(&network),
+                    Some(ch) => {
+                        let candidate = BufferId::new(&network, ch);
+                        if self.buffers.contains_key(&candidate) {
+                            candidate
+                        } else {
+                            self.active_buffer
+                                .as_ref()
+                                .filter(|id| id.network == network)
+                                .cloned()
+                                .unwrap_or_else(|| BufferId::server(&network))
+                        }
+                    }
+                    None => self
+                        .active_buffer
+                        .as_ref()
+                        .filter(|id| id.network == network)
+                        .cloned()
+                        .unwrap_or_else(|| BufferId::server(&network)),
+                };
+                let is_active = self.active_buffer.as_ref() == Some(&target_id);
+                if let Some(buf) = self.buffers.get_mut(&target_id) {
+                    buf.push_message(
+                        DisplayMessage {
+                            id: None,
+                            ts_ms,
+                            sender: None,
+                            kind: "system".into(),
+                            text,
+                            is_highlight: false,
+                            is_echo: true,
+                        },
+                        is_active,
+                    );
                 }
             }
             IpcEvent::StreamLagged { dropped_count } => {
