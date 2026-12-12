@@ -33,13 +33,22 @@ pub struct IdentityConfig {
     pub ctcp: CtcpConfig,
 }
 
+/// Default IRC realname (GECOS) advertised in `USER` / `WHOIS` when not overridden.
+#[must_use]
+pub fn default_realname() -> String {
+    format!(
+        "crusty {} - https://github.com/rescue-cats/crusty",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 impl IdentityConfig {
     #[must_use]
     pub fn new(nick: impl Into<String>) -> Self {
         let nick = nick.into();
         Self {
             username: nick.clone(),
-            realname: nick.clone(),
+            realname: default_realname(),
             nick,
             alt_nicks: Vec::new(),
             server_password: None,

@@ -441,16 +441,25 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
         "+nt"
     );
 
-    // Ctrl+X + Ctrl+Y in BufferTree closes the active DM locally (no RPC needed)
-    handle_action(Action::FocusLeft, &mut state, &client, &registry).await;
-    assert_eq!(state.focused_pane, FocusedPane::BufferTree);
+    // Ctrl+X + Ctrl+Y works directly from Chat pane (not only BufferTree)
+    assert_eq!(state.focused_pane, FocusedPane::Chat);
     handle_action(Action::CloseBufferStart, &mut state, &client, &registry).await;
     assert_eq!(state.pending_close, Some(BufferId::new("libera", "bob")));
     handle_action(Action::CloseBufferConfirm, &mut state, &client, &registry).await;
     assert!(!state.buffers.contains_key(&BufferId::new("libera", "bob")));
     assert_eq!(state.active_buffer, Some(BufferId::server("libera")));
 
-    // Typing `/` + Tab while focused on BufferTree auto-focuses Chat and cycles commands
+    // Ctrl+X on the server buffer refuses to close
+    handle_action(Action::CloseBufferStart, &mut state, &client, &registry).await;
+    assert_eq!(state.pending_close, None);
+    assert_eq!(
+        state.status_notice.as_deref(),
+        Some("Cannot close server buffer")
+    );
+
+    // Move to BufferTree, then typing `/` + Tab auto-focuses Chat and cycles commands
+    handle_action(Action::FocusLeft, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::BufferTree);
     state.input.text.clear();
     state.input.cursor = 0;
     handle_action(Action::InsertChar('/'), &mut state, &client, &registry).await;

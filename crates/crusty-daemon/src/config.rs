@@ -514,7 +514,9 @@ impl NetworkConfig {
             identity.username = u.clone();
         }
         if let Some(ref r) = self.realname {
-            identity.realname = r.clone();
+            if !r.trim().is_empty() {
+                identity.realname = r.clone();
+            }
         }
         identity.server_password = server_password;
         identity.sasl = sasl;
