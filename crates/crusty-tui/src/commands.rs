@@ -26,6 +26,8 @@ pub enum CommandOutcome {
     Quit,
     /// Execute a history search and render results in the active buffer.
     Search(HistorySearchParams),
+    /// Show help for all commands or a single command (`/help [command]`).
+    Help(Option<String>),
 }
 
 /// Metadata entry for a registered slash command (ADR-0001 extension point).
@@ -69,7 +71,12 @@ impl CommandRegistry {
             ("topic", "/topic [new_topic]", "View or set channel topic"),
             ("whois", "/whois <nick>", "Query WHOIS for a nickname"),
             ("away", "/away [message]", "Set or clear away status"),
-            ("mode", "/mode <modes...>", "Set channel modes"),
+            ("mode", "/mode [modes...]", "View or set channel/user modes"),
+            (
+                "help",
+                "/help [command]",
+                "List available commands or show usage",
+            ),
             (
                 "kick",
                 "/kick <nick> [reason]",
@@ -117,6 +124,15 @@ impl CommandRegistry {
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
         self.specs.keys().map(String::as_str).collect()
+    }
+
+    pub fn specs(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.specs.values()
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&CommandSpec> {
+        self.specs.get(&name.to_ascii_lowercase())
     }
 
     /// Parses a submitted input line in the context of the current `AppState`.
@@ -312,19 +328,40 @@ impl CommandRegistry {
                 rpc(methods::NICK_AWAY, NickAwayParams { network, message })
             }
             "mode" => {
-                let (network, channel) = require_chat_target(state)?;
                 let modes: Vec<String> = rest.split_whitespace().map(ToString::to_string).collect();
-                if modes.is_empty() {
-                    return Err(TuiError::Command("usage: /mode <modes...>".into()));
+                let id = state
+                    .active_buffer
+                    .as_ref()
+                    .ok_or_else(|| TuiError::Command("no active buffer".into()))?;
+                if id.is_server() {
+                    if modes.is_empty() {
+                        return Err(TuiError::Command("usage: /mode <modes...>".into()));
+                    }
+                    let nick = state
+                        .networks
+                        .get(&id.network)
+                        .map(|n| n.nick.clone())
+                        .filter(|n| !n.is_empty())
+                        .ok_or_else(|| TuiError::Command("not connected to a network".into()))?;
+                    rpc(
+                        methods::CHANNEL_MODE,
+                        ChannelModeParams {
+                            network: id.network.clone(),
+                            channel: nick,
+                            modes,
+                        },
+                    )
+                } else {
+                    let (network, channel) = require_chat_target(state)?;
+                    rpc(
+                        methods::CHANNEL_MODE,
+                        ChannelModeParams {
+                            network,
+                            channel,
+                            modes,
+                        },
+                    )
                 }
-                rpc(
-                    methods::CHANNEL_MODE,
-                    ChannelModeParams {
-                        network,
-                        channel,
-                        modes,
-                    },
-                )
             }
             "kick" => {
                 let (network, channel) = require_chat_target(state)?;
@@ -408,6 +445,14 @@ impl CommandRegistry {
                     sender_nick: None,
                     limit: 20,
                 }))
+            }
+            "help" => {
+                let topic = rest
+                    .split_whitespace()
+                    .next()
+                    .map(|s| s.trim_start_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
+                Ok(CommandOutcome::Help(topic))
             }
             "clear" => Ok(CommandOutcome::ClearBuffer),
             "detach" => Ok(CommandOutcome::Detach),

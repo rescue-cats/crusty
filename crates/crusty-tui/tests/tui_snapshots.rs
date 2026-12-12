@@ -462,6 +462,71 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
     handle_action(Action::TabCompletePrev, &mut state, &client, &registry).await;
     assert_eq!(state.input.text, "/away ");
 
+    // ServerReply routing: WHOIS/AWAY -> active buffer, MOTD -> server buffer, 306/305 toggles away
+    state.select_buffer(BufferId::new("libera", "#rust"));
+    state.apply_event(EventEnvelope {
+        seq: 11,
+        ts: "2026-12-11T21:01:00Z".into(),
+        event: IpcEvent::ServerReply {
+            network: "libera".into(),
+            target: None,
+            code: "311".into(),
+            text: "[whois] alice (~alice@host) — Alice".into(),
+        },
+    });
+    assert!(state.buffers[&BufferId::new("libera", "#rust")]
+        .messages
+        .iter()
+        .any(|m| m.text.contains("[whois] alice")));
+
+    state.apply_event(EventEnvelope {
+        seq: 12,
+        ts: "2026-12-11T21:02:00Z".into(),
+        event: IpcEvent::ServerReply {
+            network: "libera".into(),
+            target: None,
+            code: "306".into(),
+            text: "You have been marked as being away".into(),
+        },
+    });
+    assert!(state.networks["libera"].away);
+
+    state.apply_event(EventEnvelope {
+        seq: 13,
+        ts: "2026-12-11T21:03:00Z".into(),
+        event: IpcEvent::ServerReply {
+            network: "libera".into(),
+            target: None,
+            code: "305".into(),
+            text: "You are no longer marked as being away".into(),
+        },
+    });
+    assert!(!state.networks["libera"].away);
+
+    state.apply_event(EventEnvelope {
+        seq: 14,
+        ts: "2026-12-11T21:04:00Z".into(),
+        event: IpcEvent::ServerReply {
+            network: "libera".into(),
+            target: Some("*server*".into()),
+            code: "372".into(),
+            text: "- Welcome to libera".into(),
+        },
+    });
+    assert!(state.buffers[&BufferId::server("libera")]
+        .messages
+        .iter()
+        .any(|m| m.text == "- Welcome to libera"));
+
+    // /help prints command list in active buffer
+    state.input.text = "/help whois".into();
+    state.input.cursor = state.input.text.len();
+    handle_action(Action::SubmitInput, &mut state, &client, &registry).await;
+    assert!(state.buffers[&BufferId::new("libera", "#rust")]
+        .messages
+        .iter()
+        .any(|m| m.text.contains("/whois <nick>")));
+
     drop(client);
     server_task.await.unwrap();
 }

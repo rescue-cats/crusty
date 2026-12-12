@@ -358,6 +358,11 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
     let text = if let Some(buf) = state.current_buffer() {
         let net = state.networks.get(&buf.id.network);
         let nick = net.map(|n| n.nick.as_str()).unwrap_or("-");
+        let away_part = if net.is_some_and(|n| n.away) {
+            " [away]"
+        } else {
+            ""
+        };
         let phase = net.map(|n| phase_label(n.phase)).unwrap_or("disconnected");
         let modes = if buf.modes.is_empty() {
             String::new()
@@ -377,7 +382,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
             .unwrap_or_default();
 
         format!(
-            " [{}/{}] [nick: {nick}]{modes} [{phase}]{unread_part}{notice}",
+            " [{}/{}] [nick: {nick}]{away_part}{modes} [{phase}]{unread_part}{notice}",
             buf.id.network, buf.display_name
         )
     } else {

@@ -61,6 +61,7 @@ Every event carries a monotonically increasing `seq` (per daemon run) and UTC RF
 - `message.received` — `PRIVMSG`, `NOTICE`, `ACTION` (includes `network`, `target`, `sender`, `text`, `msgid`, `server_time`, `tags`, `is_highlight`, `is_echo`).
 - `user.nick` / `user.quit` / `user.away` / `user.account`.
 - `read_marker.updated` — synced across TUI, bouncer clients, and server `draft/read-marker`.
+- `server.reply` — formatted IRC server numeric replies (`WHOIS`, `AWAY`, channel modes/banlist, MOTD/LUSERS, errors), `INVITE`, `ERROR`, and IRCv3 standard replies (`FAIL`/`WARN`/`NOTE`).
 - `stream.lagged` — emitted when a slow subscriber dropped events (`dropped_count`); client should resync via `network.list` / `history.fetch`.
 
 ## Standard Error Codes

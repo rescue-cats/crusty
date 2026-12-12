@@ -359,6 +359,29 @@ async fn execute_input_line(
                 Err(e) => state.push_local_system_message(format!("Search error: {e}")),
             }
         }
+        Ok(CommandOutcome::Help(topic)) => match topic {
+            Some(cmd) => {
+                if let Some(spec) = registry.get(&cmd) {
+                    state.push_local_system_message(format!(
+                        "{} — {}",
+                        spec.usage, spec.description
+                    ));
+                } else {
+                    state.push_local_system_message(format!(
+                        "Unknown command '/{cmd}'. Type /help for a list of commands."
+                    ));
+                }
+            }
+            None => {
+                state.push_local_system_message("Available commands:");
+                for spec in registry.specs() {
+                    state.push_local_system_message(format!(
+                        "  {:<32} {}",
+                        spec.usage, spec.description
+                    ));
+                }
+            }
+        },
         Err(e) => state.push_local_system_message(format!("{e}")),
     }
 }

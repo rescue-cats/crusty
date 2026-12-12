@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crusty_core::{
     BoxedStream, ConnectionConfig, ConnectionPhase, CoreError, CoreEvent, CtcpMessage, IrcSession,
-    Message, Priority, ReconnectBackoff, SessionCommand, TransportConfig,
+    Message, Priority, ReconnectBackoff, SessionCommand, StandardReplyKind, TransportConfig,
 };
 use crusty_ipc::{
     ChannelMemberDto, ChannelSummary, ConnectionPhaseDto, IpcEvent, NetworkAddParams,
@@ -1052,6 +1052,13 @@ async fn handle_core_event(
                     channel: target,
                     modes,
                 });
+            } else if !modes.is_empty() {
+                event_bus.publish(IpcEvent::ServerReply {
+                    network: net_name.to_string(),
+                    target: None,
+                    code: "MODE".into(),
+                    text: format!("User mode for {target}: {}", modes.join(" ")),
+                });
             }
         }
         CoreEvent::Privmsg {
@@ -1271,14 +1278,218 @@ async fn handle_core_event(
                 });
             }
         }
+        CoreEvent::StandardReply {
+            kind,
+            command,
+            code,
+            context,
+            description,
+        } => {
+            let kind_str = match kind {
+                StandardReplyKind::Fail => "FAIL",
+                StandardReplyKind::Warn => "WARN",
+                StandardReplyKind::Note => "NOTE",
+            };
+            let ctx = if context.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", context.join(" "))
+            };
+            event_bus.publish(IpcEvent::ServerReply {
+                network: net_name.to_string(),
+                target: None,
+                code: format!("{kind_str}:{code}"),
+                text: format!("[{kind_str} {command}/{code}]{ctx} {description}"),
+            });
+        }
+        CoreEvent::RawMessage(msg) => {
+            if let Some((target, code, text)) = format_raw_server_reply(&msg) {
+                event_bus.publish(IpcEvent::ServerReply {
+                    network: net_name.to_string(),
+                    target,
+                    code,
+                    text,
+                });
+            }
+        }
         CoreEvent::ISupportUpdated
         | CoreEvent::CtcpReceived { .. }
         | CoreEvent::Tagmsg { .. }
         | CoreEvent::BatchCompleted(_)
-        | CoreEvent::StandardReply { .. }
-        | CoreEvent::PongReceived(_)
-        | CoreEvent::RawMessage(_) => {}
+        | CoreEvent::PongReceived(_) => {}
     }
+}
+
+/// Formats unhandled IRC server numerics and protocol replies into user-facing
+/// `(target_hint, code, text)` tuples for `IpcEvent::ServerReply`.
+fn format_raw_server_reply(msg: &Message) -> Option<(Option<String>, String, String)> {
+    if let Ok(code) = msg.command.parse::<u16>() {
+        let code_str = format!("{code:03}");
+        let p = &msg.params;
+        // Skip the leading `<client>` parameter present on all standard IRC numerics.
+        let rest = if p.len() > 1 { &p[1..] } else { &p[..] };
+        if rest.is_empty() {
+            return None;
+        }
+
+        return match code {
+            // Connection banners, LUSERS, and MOTD -> server buffer so channels stay clean.
+            2..=4 | 250..=266 | 372 | 375 | 376 | 422 => {
+                Some((Some("*server*".into()), code_str, rest.join(" ")))
+            }
+            // 301 RPL_AWAY: <me> <nick> :<away message>
+            301 if rest.len() >= 2 => Some((
+                None,
+                code_str,
+                format!("[away] {} is away: {}", rest[0], rest[1]),
+            )),
+            // 305 RPL_UNAWAY / 306 RPL_NOWAWAY: <me> :<text>
+            305 | 306 => Some((None, code_str, rest.join(" "))),
+            // 311 RPL_WHOISUSER: <me> <nick> <user> <host> * :<realname>
+            311 if rest.len() >= 5 => Some((
+                None,
+                code_str,
+                format!(
+                    "[whois] {} ({}@{}) — {}",
+                    rest[0], rest[1], rest[2], rest[4]
+                ),
+            )),
+            // 312 RPL_WHOISSERVER: <me> <nick> <server> :<server info>
+            312 if rest.len() >= 3 => Some((
+                None,
+                code_str,
+                format!("[whois] {} server: {} ({})", rest[0], rest[1], rest[2]),
+            )),
+            // 313 RPL_WHOISOPERATOR / 671 RPL_WHOISSECURE / 378 / 379
+            313 | 378 | 379 | 671 if rest.len() >= 2 => Some((
+                None,
+                code_str,
+                format!("[whois] {} {}", rest[0], rest[1..].join(" ")),
+            )),
+            // 314 RPL_WHOWASUSER: <me> <nick> <user> <host> * :<realname>
+            314 if rest.len() >= 5 => Some((
+                None,
+                code_str,
+                format!(
+                    "[whowas] {} ({}@{}) — {}",
+                    rest[0], rest[1], rest[2], rest[4]
+                ),
+            )),
+            // 317 RPL_WHOISIDLE: <me> <nick> <secs> [<signon>] :<text>
+            317 if rest.len() >= 2 => {
+                let idle = rest[1]
+                    .parse::<u64>()
+                    .map(format_duration_secs)
+                    .unwrap_or_else(|_| rest[1].clone());
+                Some((None, code_str, format!("[whois] {} idle: {idle}", rest[0])))
+            }
+            // 318 RPL_ENDOFWHOIS: <me> <nick> :<text>
+            318 if rest.len() >= 2 => {
+                Some((None, code_str, format!("[whois] {}: {}", rest[0], rest[1])))
+            }
+            // 319 RPL_WHOISCHANNELS: <me> <nick> :<channels>
+            319 if rest.len() >= 2 => Some((
+                None,
+                code_str,
+                format!("[whois] {} channels: {}", rest[0], rest[1]),
+            )),
+            // 330 RPL_WHOISACCOUNT: <me> <nick> <account> :<text>
+            330 if rest.len() >= 3 => Some((
+                None,
+                code_str,
+                format!("[whois] {} {} {}", rest[0], rest[2], rest[1]),
+            )),
+            // 338 RPL_WHOISACTUALLY: <me> <nick> <host> :<text>
+            338 if rest.len() >= 3 => Some((
+                None,
+                code_str,
+                format!("[whois] {} {} {}", rest[0], rest[2], rest[1]),
+            )),
+            // 324 RPL_CHANNELMODEIS: <me> <channel> <modes...>
+            324 if rest.len() >= 2 => Some((
+                Some(rest[0].clone()),
+                code_str,
+                format!("Channel modes for {}: {}", rest[0], rest[1..].join(" ")),
+            )),
+            // 329 RPL_CREATIONTIME: <me> <channel> <ts>
+            329 if rest.len() >= 2 => Some((
+                Some(rest[0].clone()),
+                code_str,
+                format!("Channel {} created at {}", rest[0], rest[1]),
+            )),
+            // 331 RPL_NOTOPIC: <me> <channel> :<text>
+            331 if rest.len() >= 2 => Some((Some(rest[0].clone()), code_str, rest[1].clone())),
+            // 367 RPL_BANLIST: <me> <channel> <mask> [setter] [ts]
+            367 if rest.len() >= 2 => Some((
+                Some(rest[0].clone()),
+                code_str,
+                format!("Ban list {}: {}", rest[0], rest[1..].join(" ")),
+            )),
+            // 368 RPL_ENDOFBANLIST: <me> <channel> :<text>
+            368 if rest.len() >= 2 => Some((Some(rest[0].clone()), code_str, rest[1].clone())),
+            // 400..=599 IRC error numerics
+            400..=599 => {
+                let target = rest
+                    .first()
+                    .filter(|s| s.starts_with('#') || s.starts_with('&'))
+                    .cloned();
+                let body = if rest.len() >= 2 {
+                    format!("[{code_str}] {}: {}", rest[0], rest[1..].join(" "))
+                } else {
+                    format!("[{code_str}] {}", rest[0])
+                };
+                Some((target, code_str, body))
+            }
+            // Any other numeric (VERSION, TIME, WHO, LIST, INFO, etc.)
+            _ => Some((
+                None,
+                code_str.clone(),
+                format!("[{code_str}] {}", rest.join(" ")),
+            )),
+        };
+    }
+
+    match msg.command.to_ascii_uppercase().as_str() {
+        "INVITE" if msg.params.len() >= 2 => {
+            let inviter = msg
+                .prefix
+                .as_ref()
+                .and_then(|p| p.nick())
+                .unwrap_or("someone");
+            Some((
+                None,
+                "INVITE".into(),
+                format!("{inviter} invited you to {}", msg.params[1]),
+            ))
+        }
+        "ERROR" => Some((
+            Some("*server*".into()),
+            "ERROR".into(),
+            format!("Server error: {}", msg.params.join(" ")),
+        )),
+        _ => None,
+    }
+}
+
+fn format_duration_secs(total: u64) -> String {
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    let mins = (total % 3_600) / 60;
+    let secs = total % 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if secs > 0 || parts.is_empty() {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join(" ")
 }
 
 fn map_phase(phase: ConnectionPhase) -> ConnectionPhaseDto {
@@ -1296,4 +1507,75 @@ fn map_phase(phase: ConnectionPhase) -> ConnectionPhaseDto {
 fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let dt = OffsetDateTime::parse(s, &Rfc3339).ok()?;
     Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_whois_away_errors_and_motd_server_replies() {
+        let whois_user: Message = ":irc.example 311 me alice ~alice host.net * :Alice Dev"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&whois_user).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(code, "311");
+        assert_eq!(text, "[whois] alice (~alice@host.net) — Alice Dev");
+
+        let whois_idle: Message = ":irc.example 317 me alice 3665 1700000000 :seconds idle"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&whois_idle).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(code, "317");
+        assert_eq!(text, "[whois] alice idle: 1h 1m 5s");
+
+        let whois_end: Message = ":irc.example 318 me alice :End of /WHOIS list."
+            .parse()
+            .unwrap();
+        let (_, code, text) = format_raw_server_reply(&whois_end).unwrap();
+        assert_eq!(code, "318");
+        assert_eq!(text, "[whois] alice: End of /WHOIS list.");
+
+        let now_away: Message = ":irc.example 306 me :You have been marked as being away"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&now_away).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(code, "306");
+        assert_eq!(text, "You have been marked as being away");
+
+        let unaway: Message = ":irc.example 305 me :You are no longer marked as being away"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&unaway).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(code, "305");
+        assert_eq!(text, "You are no longer marked as being away");
+
+        let no_nick: Message = ":irc.example 401 me ghost :No such nick/channel"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&no_nick).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(code, "401");
+        assert_eq!(text, "[401] ghost: No such nick/channel");
+
+        let chan_err: Message = ":irc.example 482 me #rust :You're not channel operator"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&chan_err).unwrap();
+        assert_eq!(target.as_deref(), Some("#rust"));
+        assert_eq!(code, "482");
+        assert_eq!(text, "[482] #rust: You're not channel operator");
+
+        let motd: Message = ":irc.example 372 me :- Welcome to the server!"
+            .parse()
+            .unwrap();
+        let (target, code, text) = format_raw_server_reply(&motd).unwrap();
+        assert_eq!(target.as_deref(), Some("*server*"));
+        assert_eq!(code, "372");
+        assert_eq!(text, "- Welcome to the server!");
+    }
 }
