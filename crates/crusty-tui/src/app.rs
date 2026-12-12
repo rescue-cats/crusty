@@ -32,11 +32,13 @@ pub async fn run_interactive(
     client: IpcClient,
     mut event_rx: mpsc::Receiver<EventEnvelope>,
     config: TuiConfig,
+    utc_offset: time::UtcOffset,
 ) -> Result<(), TuiError> {
     let theme = Theme::from_config(&config.theme);
     let keymap = Keymap::from_config(&config.keybindings);
     let registry = CommandRegistry::with_defaults();
     let mut state = AppState::new(config.layout.clone());
+    state.utc_offset = utc_offset;
 
     bootstrap_state(&client, &mut state).await;
 

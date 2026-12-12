@@ -394,6 +394,7 @@ impl InputState {
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub layout: LayoutConfig,
+    pub utc_offset: time::UtcOffset,
     pub networks: BTreeMap<String, NetworkView>,
     pub buffers: BTreeMap<BufferId, BufferState>,
     pub active_buffer: Option<BufferId>,
@@ -411,6 +412,7 @@ impl AppState {
     pub fn new(layout: LayoutConfig) -> Self {
         Self {
             layout,
+            utc_offset: time::UtcOffset::UTC,
             networks: BTreeMap::new(),
             buffers: BTreeMap::new(),
             active_buffer: None,
