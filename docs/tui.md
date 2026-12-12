@@ -41,7 +41,7 @@ depends_on: [architecture, ipc-protocol, config]
 
 ## Slash Commands & Completion
 
-- Core commands: `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nick`, `/topic`, `/whois`, `/away`, `/mode`, `/kick`, `/ban`, `/raw`, `/connect`, `/disconnect`, `/search`, `/clear`, `/detach`, `/quit`.
+- Core commands: `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/mode`, `/kick`, `/ban`, `/raw`, `/connect`, `/disconnect`, `/history`, `/search`, `/help`, `/clear`, `/detach`, `/quit`.
 - Tab completion for: commands, nicks in active buffer (recency-weighted), joined channel names.
 - Input history (`Up`/`Down`, persisted in memory or optional state file).
 

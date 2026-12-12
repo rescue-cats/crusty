@@ -20,3 +20,5 @@ check_forbidden crusty-tui crusty-core crusty-storage crusty-bouncer crusty-daem
 check_forbidden crusty-daemon ratatui crossterm
 check_forbidden crusty-core crusty-ipc crusty-storage crusty-bouncer crusty-daemon crusty-tui
 check_forbidden crusty-ipc crusty-core crusty-storage crusty-bouncer crusty-daemon crusty-tui
+check_forbidden crusty-storage crusty-core crusty-ipc crusty-bouncer crusty-daemon crusty-tui
+check_forbidden crusty-bouncer crusty-ipc crusty-daemon crusty-tui ratatui crossterm

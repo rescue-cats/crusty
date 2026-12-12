@@ -23,8 +23,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Compute lowercased repo name
+        id: cache
+        run: echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR for BuildKit cache
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run containerized release test & audit gates
         uses: docker/build-push-action@v6
@@ -32,11 +43,29 @@ jobs:
           context: .
           target: test
           push: false
-          cache-from: type=gha
+          cache-from: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:test
+          cache-to: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:test,mode=max
 
-      - name: Build & run E2E suite
+      - name: Build E2E test image (release-only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: e2e
+          load: true
+          tags: crusty-e2e:release
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:e2e
+            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:test
+          cache-to: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:e2e,mode=max
+
+      - name: Wait for Ergo IRCd and run E2E suite
         run: |
-          DOCKER_BUILDKIT=1 docker build --target e2e -t crusty-e2e:release .
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/6667) 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
           docker run --rm --network host \
             -e ERGO_ADDR=127.0.0.1:6667 \
             crusty-e2e:release
@@ -44,33 +73,47 @@ jobs:
   build-binaries:
     name: Build Static Binaries (${{ matrix.target }})
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux/amd64
             target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            arch: amd64
           - platform: linux/arm64
             target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Compute lowercased repo name
+        id: cache
+        run: echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Extract static release binaries
+      - name: Log in to GHCR for BuildKit cache
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract static dist binaries (LTO)
         uses: docker/build-push-action@v6
         with:
           context: .
           target: artifacts
           platforms: ${{ matrix.platform }}
+          build-args: CARGO_PROFILE=dist
           outputs: type=local,dest=dist/${{ matrix.target }}
-          cache-from: type=gha
+          cache-from: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-${{ matrix.arch }},mode=max
 
       - name: Package tarball
         run: |
@@ -123,11 +166,15 @@ jobs:
 
   publish-oci:
     name: Publish Multi-Arch crustyd OCI Image
-    needs: verify
+    needs: build-binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Compute lowercased repo name
+        id: cache
+        run: echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -152,14 +199,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      - name: Build and push multi-arch crustyd image
+      - name: Build and push multi-arch crustyd image (reusing native dist caches)
         uses: docker/build-push-action@v6
         with:
           context: .
           target: runtime
           platforms: linux/amd64,linux/arm64
+          build-args: CARGO_PROFILE=dist
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-amd64
+            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-arm64

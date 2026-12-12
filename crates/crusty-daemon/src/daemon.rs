@@ -132,6 +132,12 @@ impl DaemonRuntime {
             None => None,
         };
 
+        if config.bouncer.enabled {
+            tracing::warn!(
+                "bouncer.enabled = true in daemon.toml, but IRCv3 bouncer listener is not yet implemented (scheduled for M5)"
+            );
+        }
+
         let (control_tx, control_rx) = mpsc::channel(32);
         let ctx = Arc::new(IpcServerContext::new(
             event_bus,
@@ -139,7 +145,7 @@ impl DaemonRuntime {
             storage_worker.handle(),
             auth_token,
             config.ipc.allow_raw_commands,
-            config.bouncer.enabled,
+            false,
             control_tx,
         ));
 

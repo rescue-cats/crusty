@@ -59,6 +59,6 @@ Maintains canonical in-memory state per network (pure data, no I/O coupling):
 
 ## Explicitly Deferred (Out of Core Scope)
 
-- **DCC** (file transfers, direct chat) — deferred to M5.
-- **Client-to-client E2EE** (OTR / FiSH) — deferred to M5.
+- **DCC** (file transfers, direct chat) — deferred to M6.
+- **Client-to-client E2EE** (OTR / FiSH) — deferred to M6.
 - **STS** (Strict Transport Security cache persistence) — optional follow-up after M1.
