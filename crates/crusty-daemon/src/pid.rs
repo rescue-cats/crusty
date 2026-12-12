@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::DaemonError;
@@ -14,44 +15,88 @@ pub struct PidLock {
 impl PidLock {
     /// Acquires the PID lock and checks for stale socket/PID files.
     ///
-    /// - If `socket_path` exists and accepts a connection, returns [`DaemonError::AlreadyRunning`].
+    /// - If `socket_path` exists and accepts a connection (or cannot be proved stale),
+    ///   returns [`DaemonError::AlreadyRunning`].
     /// - If `pid_path` exists and points to a live process, returns [`DaemonError::AlreadyRunning`].
-    /// - Otherwise removes any stale PID/socket files and writes the current PID.
+    /// - Uses atomic `create_new(true)` when creating `pid_path` so concurrent startups race safely.
     pub fn acquire(
         pid_path: Option<PathBuf>,
         socket_path: Option<PathBuf>,
     ) -> Result<Self, DaemonError> {
         #[cfg(unix)]
         if let Some(ref sock) = socket_path {
-            if sock.exists() {
-                if std::os::unix::net::UnixStream::connect(sock).is_ok() {
-                    let pid = pid_path.as_deref().and_then(read_pid).unwrap_or(0);
-                    return Err(DaemonError::AlreadyRunning { pid });
+            if let Ok(meta) = fs::symlink_metadata(sock) {
+                use std::os::unix::fs::FileTypeExt;
+                if meta.file_type().is_socket() {
+                    match std::os::unix::net::UnixStream::connect(sock) {
+                        Ok(_) => {
+                            let pid = pid_path.as_deref().and_then(read_pid).unwrap_or(0);
+                            return Err(DaemonError::AlreadyRunning { pid });
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            tracing::warn!(path = %sock.display(), "removing stale IPC unix socket");
+                            let _ = fs::remove_file(sock);
+                        }
+                        Err(_) => {
+                            let pid = pid_path.as_deref().and_then(read_pid).unwrap_or(0);
+                            return Err(DaemonError::AlreadyRunning { pid });
+                        }
+                    }
                 }
-                tracing::warn!(path = %sock.display(), "removing stale IPC unix socket");
-                let _ = fs::remove_file(sock);
             }
         }
 
         if let Some(ref pid_file) = pid_path {
-            if let Some(existing_pid) = read_pid(pid_file) {
-                if existing_pid != std::process::id() && is_process_alive(existing_pid) {
-                    return Err(DaemonError::AlreadyRunning { pid: existing_pid });
-                }
-                tracing::warn!(
-                    path = %pid_file.display(),
-                    pid = existing_pid,
-                    "removing stale PID file"
-                );
-                let _ = fs::remove_file(pid_file);
-            }
-
             if let Some(parent) = pid_file.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(pid_file, format!("{}\n", std::process::id()))?;
+
+            let pid_line = format!("{}\n", std::process::id());
+            let mut acquired = false;
+            for attempt in 0..2 {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(pid_file)
+                {
+                    Ok(mut file) => {
+                        file.write_all(pid_line.as_bytes())?;
+                        acquired = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                        if let Some(existing_pid) = read_pid(pid_file) {
+                            if existing_pid != std::process::id() && is_process_alive(existing_pid)
+                            {
+                                return Err(DaemonError::AlreadyRunning { pid: existing_pid });
+                            }
+                            tracing::warn!(
+                                path = %pid_file.display(),
+                                pid = existing_pid,
+                                "removing stale PID file"
+                            );
+                        }
+                        let _ = fs::remove_file(pid_file);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let pid = read_pid(pid_file).unwrap_or(0);
+                        return Err(DaemonError::AlreadyRunning { pid });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !acquired {
+                let pid = read_pid(pid_file).unwrap_or(0);
+                return Err(DaemonError::AlreadyRunning { pid });
+            }
         }
 
         Ok(Self {
@@ -81,14 +126,25 @@ fn read_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
 }
 
-/// Checks if a PID is alive without using `unsafe` (on Linux via `/proc/<pid>`).
+/// Checks if a PID is alive (and not a zombie) without using `unsafe`.
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                // Format: "<pid> (<comm>) <state> ..." — find last ')' to handle spaces in comm.
+                let state = stat
+                    .rfind(')')
+                    .and_then(|idx| stat.get(idx + 2..idx + 3))
+                    .unwrap_or("");
+                state != "Z" && state != "X"
+            }
+            Err(_) => false,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -29,26 +29,28 @@ impl<R: AsyncRead + Unpin> NdjsonReader<R> {
     }
 
     /// Reads and parses the next JSON-RPC 2.0 [`WireFrame`], returning `Ok(None)` on clean EOF.
+    ///
+    /// Cancellation-safe: partial bytes already consumed from `BufReader` remain in
+    /// `self.buf` across calls if this future is dropped inside `tokio::select!`.
     pub async fn read_frame(&mut self) -> Result<Option<WireFrame>, IpcError> {
         loop {
-            self.buf.clear();
-            let mut total = 0usize;
-
             loop {
                 let available = self.reader.fill_buf().await?;
                 if available.is_empty() {
-                    if total == 0 {
+                    if self.buf.is_empty() {
                         return Ok(None);
                     }
                     break;
                 }
                 if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                     let take = pos + 1;
-                    if total + take > self.max_frame_len {
+                    let actual = self.buf.len() + take;
+                    if actual > self.max_frame_len {
                         self.reader.consume(take);
+                        self.buf.clear();
                         return Err(IpcError::FrameTooLarge {
                             max: self.max_frame_len,
-                            actual: total + take,
+                            actual,
                         });
                     }
                     self.buf.extend_from_slice(&available[..take]);
@@ -56,18 +58,21 @@ impl<R: AsyncRead + Unpin> NdjsonReader<R> {
                     break;
                 }
                 let len = available.len();
-                if total + len > self.max_frame_len {
+                let actual = self.buf.len() + len;
+                if actual > self.max_frame_len {
+                    self.reader.consume(len);
+                    self.buf.clear();
                     return Err(IpcError::FrameTooLarge {
                         max: self.max_frame_len,
-                        actual: total + len,
+                        actual,
                     });
                 }
                 self.buf.extend_from_slice(available);
-                total += len;
                 self.reader.consume(len);
             }
 
-            let line = std::str::from_utf8(&self.buf)
+            let raw = std::mem::take(&mut self.buf);
+            let line = std::str::from_utf8(&raw)
                 .map_err(|e| IpcError::InvalidFrame(format!("non-UTF-8 NDJSON frame: {e}")))?
                 .trim();
             if line.is_empty() {
@@ -129,5 +134,34 @@ mod tests {
         let err = reader.read_frame().await.unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge { max: 64, .. }));
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn reader_is_cancel_safe_across_select_cancellation() {
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut reader = NdjsonReader::new(rx);
+
+        // Write first half of a JSON-RPC frame without trailing newline
+        let full = r#"{"jsonrpc":"2.0","id":1,"method":"session.ping","params":{}}"#;
+        let (part1, part2) = full.split_at(24);
+        tx.write_all(part1.as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+
+        // Poll read_frame inside select! and cancel it after it consumes part1
+        let cancelled = tokio::select! {
+            _ = reader.read_frame() => false,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => true,
+        };
+        assert!(cancelled);
+
+        // Now send the remainder + newline and ensure the full frame parses cleanly
+        tx.write_all(format!("{part2}\n").as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+
+        let frame = reader.read_frame().await.unwrap().expect("complete frame");
+        match frame {
+            WireFrame::Request(req) => assert_eq!(req.method, "session.ping"),
+            other => panic!("expected request, got {other:?}"),
+        }
     }
 }

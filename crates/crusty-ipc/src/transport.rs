@@ -76,19 +76,31 @@ pub fn in_memory_pair(
     (IpcConnection::new(a), IpcConnection::new(b))
 }
 
-/// Binds a Unix domain socket listener at `path` and enforces `0600` file permissions.
+/// Binds a Unix domain socket listener at `path` and enforces `0700` parent dir + `0600` socket permissions.
 #[cfg(unix)]
 pub fn bind_unix_socket(path: impl AsRef<Path>) -> Result<UnixListener, IpcError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
+            // Restrict parent directory to owner-only before bind() to close any TOCTOU window.
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)?;
+        } else {
+            return Err(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to overwrite non-socket file at '{}'",
+                    path.display()
+                ),
+            )));
+        }
     }
 
     let listener = UnixListener::bind(path)?;
@@ -104,10 +116,19 @@ pub async fn connect_unix(path: impl AsRef<Path>) -> Result<IpcConnection<UnixSt
 }
 
 /// Server-side TLS 1.3 configuration for optional remote IPC over TCP.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IpcTlsServerConfig {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for IpcTlsServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcTlsServerConfig")
+            .field("cert_pem", &format!("<{} bytes>", self.cert_pem.len()))
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Client-side certificate verification mode for remote TLS IPC.
@@ -130,21 +151,45 @@ pub struct TlsIpcListener {
     acceptor: TlsAcceptor,
 }
 
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl TlsIpcListener {
     pub fn local_addr(&self) -> Result<std::net::SocketAddr, IpcError> {
         Ok(self.tcp.local_addr()?)
     }
 
+    /// Accepts a raw TCP connection and returns a clone of the [`TlsAcceptor`] so callers
+    /// can spawn the TLS handshake off the accept loop (preventing slow-handshake DoS).
+    pub async fn accept_tcp(
+        &self,
+    ) -> Result<(TcpStream, std::net::SocketAddr, TlsAcceptor), IpcError> {
+        let (stream, addr) = self.tcp.accept().await?;
+        let _ = stream.set_nodelay(true);
+        Ok((stream, addr, self.acceptor.clone()))
+    }
+
+    /// Completes the TLS 1.3 server handshake with a bounded timeout and `max_frame_len`.
+    pub async fn handshake(
+        acceptor: TlsAcceptor,
+        stream: TcpStream,
+        max_frame_len: usize,
+    ) -> Result<IpcConnection<TlsStream<TcpStream>>, IpcError> {
+        let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+            .await
+            .map_err(|_| IpcError::Tls("TLS IPC handshake timed out".into()))?
+            .map_err(|e| IpcError::Tls(e.to_string()))?;
+        Ok(IpcConnection::with_max_frame_len(
+            TlsStream::Server(tls),
+            max_frame_len,
+        ))
+    }
+
     pub async fn accept(
         &self,
     ) -> Result<(IpcConnection<TlsStream<TcpStream>>, std::net::SocketAddr), IpcError> {
-        let (stream, addr) = self.tcp.accept().await?;
-        let tls = self
-            .acceptor
-            .accept(stream)
-            .await
-            .map_err(|e| IpcError::Tls(e.to_string()))?;
-        Ok((IpcConnection::new(TlsStream::Server(tls)), addr))
+        let (stream, addr, acceptor) = self.accept_tcp().await?;
+        let conn = Self::handshake(acceptor, stream, DEFAULT_MAX_FRAME_LEN).await?;
+        Ok((conn, addr))
     }
 }
 

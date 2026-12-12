@@ -335,7 +335,7 @@ impl InputState {
         let trimmed_len = before.trim_end().len();
         let word_start = before[..trimmed_len]
             .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .and_then(|i| before[i..].chars().next().map(|c| i + c.len_utf8()))
             .unwrap_or(0);
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;

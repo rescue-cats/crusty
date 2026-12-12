@@ -561,7 +561,7 @@ fn completion_candidates(
     let after = &text[cursor..];
     let word_start = before
         .rfind(char::is_whitespace)
-        .map(|i| i + 1)
+        .and_then(|i| before[i..].chars().next().map(|c| i + c.len_utf8()))
         .unwrap_or(0);
     let prefix = &before[word_start..];
     if prefix.is_empty() {
@@ -883,5 +883,15 @@ mod tests {
         assert_eq!(state.input.text, "/ns ");
         assert!(complete_next(&mut state, &reg));
         assert_eq!(state.input.text, "/names ");
+
+        // Multi-byte Unicode whitespace (NBSP) must not panic in Tab completion or Ctrl+W
+        state.input.text = "hi\u{00A0}al".into();
+        state.input.cursor = state.input.text.len();
+        state.input.tab_completion = None;
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "hi\u{00A0}alice ");
+
+        state.input.delete_word_back();
+        assert_eq!(state.input.text, "hi\u{00A0}");
     }
 }

@@ -12,9 +12,11 @@ use crate::wire::Message;
 type HmacSha256 = Hmac<Sha256>;
 
 const SASL_CHUNK_SIZE: usize = 400;
+const MAX_SASL_INBOUND_BYTES: usize = 64 * 1024;
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 
 /// SASL authentication configuration for a network connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SaslConfig {
     Plain {
         authcid: String,
@@ -28,6 +30,30 @@ pub enum SaslConfig {
         username: String,
         password: String,
     },
+}
+
+impl std::fmt::Debug for SaslConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain {
+                authcid, authzid, ..
+            } => f
+                .debug_struct("Plain")
+                .field("authcid", authcid)
+                .field("authzid", authzid)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::External { authzid } => f
+                .debug_struct("External")
+                .field("authzid", authzid)
+                .finish(),
+            Self::ScramSha256 { username, .. } => f
+                .debug_struct("ScramSha256")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 impl SaslConfig {
@@ -109,6 +135,12 @@ impl SaslStateMachine {
             return self.process_challenge(&assembled);
         }
 
+        if self.inbound_buf.len().saturating_add(chunk.len()) > MAX_SASL_INBOUND_BYTES {
+            self.inbound_buf.clear();
+            return Err(AuthError::InvalidChallenge(format!(
+                "SASL challenge exceeded maximum size ({MAX_SASL_INBOUND_BYTES} bytes)"
+            )));
+        }
         self.inbound_buf.push_str(chunk);
         if chunk.len() == SASL_CHUNK_SIZE {
             // More chunks follow per IRCv3 SASL spec.
@@ -136,8 +168,8 @@ impl SaslStateMachine {
                     account: self.logged_in_account.clone(),
                 })
             }
-            // 904 ERR_SASLFAIL, 905 ERR_SASLTOOLONG, 906 ERR_SASLABORTED, 907 ERR_SASLALREADY
-            904..=907 => {
+            // 902 ERR_NICKLOCKED, 904 ERR_SASLFAIL, 905 ERR_SASLTOOLONG, 906 ERR_SASLABORTED, 907 ERR_SASLALREADY
+            902 | 904..=907 => {
                 self.state = InternalState::Done;
                 let msg = params
                     .last()
@@ -217,15 +249,17 @@ impl SaslStateMachine {
                     .map_err(|e| AuthError::InvalidChallenge(e.to_string()))?;
 
                 let (server_nonce, salt_b64, iterations) = parse_scram_server_first(&server_first)?;
-                if !server_nonce.starts_with(&client_nonce) {
+                if !server_nonce.starts_with(&client_nonce)
+                    || server_nonce.len() <= client_nonce.len()
+                {
                     return Err(AuthError::InvalidChallenge(
-                        "SCRAM server nonce does not start with client nonce".into(),
+                        "SCRAM server nonce must extend client nonce".into(),
                     ));
                 }
-                if iterations == 0 {
-                    return Err(AuthError::InvalidChallenge(
-                        "SCRAM iteration count must be positive".into(),
-                    ));
+                if iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
+                    return Err(AuthError::InvalidChallenge(format!(
+                        "SCRAM iteration count {iterations} out of allowed range (1..={MAX_SCRAM_ITERATIONS})"
+                    )));
                 }
                 let salt = BASE64
                     .decode(salt_b64)
@@ -462,5 +496,53 @@ mod tests {
             .handle_authenticate(&BASE64.encode(bad_final))
             .unwrap_err();
         assert!(err.is_fatal());
+    }
+
+    #[test]
+    fn sasl_bounds_scram_iterations_nonce_inbound_buf_and_redacts_debug() {
+        let cfg = SaslConfig::ScramSha256 {
+            username: "user".into(),
+            password: "supersecretpassword".into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("supersecretpassword"));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut sm = SaslStateMachine::new(cfg.clone());
+        sm.fixed_nonce = Some("clientnonce".into());
+        sm.start();
+        sm.handle_authenticate("+").unwrap();
+
+        // Excessive PBKDF2 iterations must be rejected
+        let huge_iter = "r=clientnonceEXT,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4000000000";
+        assert!(sm.handle_authenticate(&BASE64.encode(huge_iter)).is_err());
+
+        // Server nonce that doesn't extend client nonce must be rejected
+        let mut sm2 = SaslStateMachine::new(cfg.clone());
+        sm2.fixed_nonce = Some("clientnonce".into());
+        sm2.start();
+        sm2.handle_authenticate("+").unwrap();
+        let same_nonce = "r=clientnonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        assert!(sm2.handle_authenticate(&BASE64.encode(same_nonce)).is_err());
+
+        // 902 ERR_NICKLOCKED must fail SASL
+        let mut sm3 = SaslStateMachine::new(cfg.clone());
+        sm3.start();
+        assert!(sm3
+            .handle_numeric(902, &["nick".into(), "locked".into()])
+            .is_err());
+
+        // Oversized multi-chunk AUTHENTICATE must be rejected
+        let mut sm4 = SaslStateMachine::new(cfg);
+        sm4.start();
+        let chunk = "A".repeat(SASL_CHUNK_SIZE);
+        let mut rejected = false;
+        for _ in 0..200 {
+            if sm4.handle_authenticate(&chunk).is_err() {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(rejected, "expected oversized AUTHENTICATE buffer rejection");
     }
 }

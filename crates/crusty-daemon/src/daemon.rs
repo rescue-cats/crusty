@@ -212,12 +212,21 @@ impl DaemonRuntime {
                 loop {
                     tokio::select! {
                         _ = accept_shutdown.recv() => break,
-                        res = tls_listener.accept() => {
+                        res = tls_listener.accept_tcp() => {
                             match res {
-                                Ok((conn, _addr)) => {
+                                Ok((stream, addr, acceptor)) => {
                                     let conn_ctx = Arc::clone(&task_ctx);
                                     let conn_shutdown = task_shutdown_tx.subscribe();
-                                    tokio::spawn(serve_connection(conn, conn_ctx, true, conn_shutdown));
+                                    tokio::spawn(async move {
+                                        match TlsIpcListener::handshake(acceptor, stream, max_frame_len).await {
+                                            Ok(conn) => {
+                                                serve_connection(conn, conn_ctx, true, conn_shutdown).await;
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(peer = %addr, error = %e, "TLS IPC handshake failed");
+                                            }
+                                        }
+                                    });
                                 }
                                 Err(e) => {
                                     tracing::warn!(error = %e, "TLS IPC accept failed");

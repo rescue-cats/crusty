@@ -161,31 +161,47 @@ impl Message {
     }
 
     /// Serializes the message to an IRC wire line *including* `\r\n`.
+    ///
+    /// Strips any embedded `\r`, `\n`, or `\0` bytes from all components to prevent
+    /// IRC protocol / CRLF injection.
     #[must_use]
     pub fn to_wire(&self) -> String {
         let mut out = String::new();
         if !self.tags.is_empty() {
             out.push('@');
-            out.push_str(&self.tags.to_wire_without_at());
+            push_sanitized(&mut out, &self.tags.to_wire_without_at());
             out.push(' ');
         }
         if let Some(ref prefix) = self.prefix {
             out.push(':');
-            out.push_str(&prefix.to_string());
+            push_sanitized(&mut out, &prefix.to_string());
             out.push(' ');
         }
-        out.push_str(&self.command);
+        push_sanitized(&mut out, &self.command);
 
         let last_idx = self.params.len().saturating_sub(1);
         for (idx, param) in self.params.iter().enumerate() {
             out.push(' ');
             let is_last = idx == last_idx;
+            let clean = sanitize_wire_str(param);
             let needs_colon =
-                is_last && (param.is_empty() || param.contains(' ') || param.starts_with(':'));
+                is_last && (clean.is_empty() || clean.contains(' ') || clean.starts_with(':'));
             if needs_colon {
                 out.push(':');
             }
-            out.push_str(param);
+            if is_last {
+                out.push_str(&clean);
+            } else {
+                // Non-final parameters cannot contain spaces or start with ':'.
+                let mut first = true;
+                for ch in clean.chars() {
+                    if ch == ' ' || (first && ch == ':') {
+                        continue;
+                    }
+                    first = false;
+                    out.push(ch);
+                }
+            }
         }
 
         out.push_str("\r\n");
@@ -216,6 +232,20 @@ impl FromStr for Message {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_str(s)
     }
+}
+
+fn push_sanitized(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch != '\r' && ch != '\n' && ch != '\0' {
+            out.push(ch);
+        }
+    }
+}
+
+fn sanitize_wire_str(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    push_sanitized(&mut clean, s);
+    clean
 }
 
 fn is_valid_command(cmd: &str) -> bool {
@@ -281,6 +311,20 @@ mod tests {
         let m2 = Message::new("PRIVMSG", vec!["#chan".into(), ":leading".into()]);
         assert_eq!(m2.to_wire(), "PRIVMSG #chan ::leading\r\n");
         assert_eq!(Message::parse_str(&m2.to_wire()).unwrap(), m2);
+    }
+
+    #[test]
+    fn to_wire_strips_crlf_and_nul_preventing_injection() {
+        let injected = Message::new(
+            "PRIVMSG",
+            vec!["#chan\r\nQUIT :evil".into(), "hi\r\nQUIT :bye\0!".into()],
+        );
+        let wire = injected.to_wire();
+        assert!(wire.ends_with("\r\n"));
+        let body = &wire[..wire.len() - 2];
+        assert!(!body.contains('\r'));
+        assert!(!body.contains('\n'));
+        assert!(!body.contains('\0'));
     }
 
     proptest! {

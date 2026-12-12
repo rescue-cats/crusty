@@ -98,7 +98,7 @@ impl SubscriptionFilter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHelloParams {
     pub protocol_version: String,
     pub client_name: String,
@@ -106,6 +106,17 @@ pub struct SessionHelloParams {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscriptions: Option<SubscriptionFilter>,
+}
+
+impl std::fmt::Debug for SessionHelloParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHelloParams")
+            .field("protocol_version", &self.protocol_version)
+            .field("client_name", &self.client_name)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("subscriptions", &self.subscriptions)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
