@@ -1,4 +1,7 @@
 use std::io;
+use std::time::Duration;
+
+const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
 
 use crossterm::event::{Event, EventStream};
 use crossterm::execute;
@@ -8,7 +11,7 @@ use crossterm::terminal::{
 use crusty_ipc::{
     methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
     ChannelPartParams, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
-    HistoryMarkReadParams, HistorySearchResult, NetworkListResult,
+    HistoryMarkReadParams, HistorySearchResult, IpcEvent, NetworkListResult,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -25,6 +28,15 @@ use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
 
+struct HistoryFetchOutcome {
+    buffer_id: BufferId,
+    limit: usize,
+    verbose: bool,
+    result: Result<HistoryFetchResult, TuiError>,
+}
+
+type HistoryTaskTx = mpsc::UnboundedSender<HistoryFetchOutcome>;
+
 /// Runs the interactive `ratatui` + `crossterm` TUI loop against a connected [`IpcClient`].
 pub async fn run_interactive(
     client: IpcClient,
@@ -38,7 +50,9 @@ pub async fn run_interactive(
     let mut state = AppState::new(config.layout.clone());
     state.utc_offset = utc_offset;
 
-    bootstrap_state(&client, &mut state).await;
+    let (history_tx, mut history_rx) = mpsc::unbounded_channel::<HistoryFetchOutcome>();
+
+    bootstrap_state(&client, &mut state, Some(&history_tx)).await;
 
     // Install terminal restore guard & panic hook
     enable_raw_mode()?;
@@ -65,7 +79,7 @@ pub async fn run_interactive(
                 match maybe_term {
                     Some(Ok(Event::Key(key_ev))) => {
                         if let Some(action) = keymap.resolve(key_ev) {
-                            handle_action(action, &mut state, &client, &registry).await;
+                            handle_action_inner(action, &mut state, &client, &registry, Some(&history_tx)).await;
                         }
                     }
                     Some(Ok(Event::Resize(_, _))) => {}
@@ -76,9 +90,12 @@ pub async fn run_interactive(
             maybe_ipc = event_rx.recv() => {
                 match maybe_ipc {
                     Some(env) => {
+                        let lagged = matches!(env.event, IpcEvent::StreamLagged { .. });
                         state.apply_event(env);
-                        if active_buffer_needs_history(&state) {
-                            sync_active_buffer(&client, &mut state).await;
+                        if lagged {
+                            bootstrap_state(&client, &mut state, Some(&history_tx)).await;
+                        } else if active_buffer_needs_history(&state) {
+                            sync_active_buffer(&client, &mut state, Some(&history_tx)).await;
                         }
                     }
                     None => {
@@ -86,6 +103,21 @@ pub async fn run_interactive(
                         break;
                     }
                 }
+            }
+            maybe_hist = history_rx.recv() => {
+                if let Some(outcome) = maybe_hist {
+                    apply_history_outcome(&mut state, outcome);
+                }
+            }
+            _ = async {
+                match state.status_notice_expires_at {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                state.clear_expired_notice(std::time::Instant::now());
             }
         }
     }
@@ -100,23 +132,33 @@ pub async fn handle_action(
     client: &IpcClient,
     registry: &CommandRegistry,
 ) {
+    handle_action_inner(action, state, client, registry, None).await;
+}
+
+async fn handle_action_inner(
+    action: Action,
+    state: &mut AppState,
+    client: &IpcClient,
+    registry: &CommandRegistry,
+    history_tx: Option<&HistoryTaskTx>,
+) {
     // Any action other than CloseBufferConfirm cancels a pending Ctrl+X close confirmation.
     if !matches!(
         action,
         Action::CloseBufferConfirm | Action::CloseBufferStart
     ) && state.pending_close.take().is_some()
     {
-        state.status_notice = None;
+        state.clear_notice();
     }
 
     match action {
         Action::NextBuffer => {
             state.next_buffer();
-            sync_active_buffer(client, state).await;
+            sync_active_buffer(client, state, history_tx).await;
         }
         Action::PrevBuffer => {
             state.prev_buffer();
-            sync_active_buffer(client, state).await;
+            sync_active_buffer(client, state, history_tx).await;
         }
         Action::FocusLeft => {
             state.focus_left();
@@ -136,17 +178,35 @@ pub async fn handle_action(
             state.normalize_focus();
         }
         Action::ScrollUp(n) => {
-            let should_fetch = if let Some(buf) = state.current_buffer_mut() {
-                buf.scroll_offset = buf.scroll_offset.saturating_add(n);
-                !buf.history_exhausted
-                    && !buf.loading_history
-                    && buf.scroll_offset >= buf.messages.len().saturating_sub(5)
-            } else {
-                false
-            };
-            if should_fetch {
+            let mut should_fetch = false;
+            let mut hit_exhausted = false;
+            let mut already_loading = false;
+            if let Some(buf) = state.current_buffer_mut() {
+                let max_scroll = buf.last_max_scroll.get();
+                let next_offset = buf.scroll_offset.saturating_add(n);
+                buf.scroll_offset = if max_scroll > 0 {
+                    next_offset.min(max_scroll)
+                } else {
+                    next_offset
+                };
+                let near_top = max_scroll == 0 || buf.scroll_offset >= max_scroll.saturating_sub(5);
+                if near_top && buf.kind != BufferKind::Server {
+                    if buf.history_exhausted {
+                        hit_exhausted = true;
+                    } else if buf.loading_history {
+                        already_loading = true;
+                    } else {
+                        should_fetch = true;
+                    }
+                }
+            }
+            if hit_exhausted {
+                state.set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
+            } else if already_loading {
+                state.set_persistent_notice("Loading older history...");
+            } else if should_fetch {
                 let limit = state.layout.history_page_size.max(1);
-                load_older_history(client, state, limit, false).await;
+                load_older_history(client, state, limit, true, history_tx).await;
             }
         }
         Action::ScrollDown(n) => {
@@ -161,7 +221,7 @@ pub async fn handle_action(
         }
         Action::LoadOlderHistory => {
             let limit = state.layout.history_page_size.max(1);
-            load_older_history(client, state, limit, true).await;
+            load_older_history(client, state, limit, true, history_tx).await;
         }
         Action::InsertChar(c) => {
             state.focused_pane = FocusedPane::Chat;
@@ -189,7 +249,7 @@ pub async fn handle_action(
             FocusedPane::Nicklist => state.nicklist_up(),
             FocusedPane::BufferTree => {
                 state.prev_buffer();
-                sync_active_buffer(client, state).await;
+                sync_active_buffer(client, state, history_tx).await;
             }
             FocusedPane::Chat => state.input.history_prev(),
         },
@@ -197,7 +257,7 @@ pub async fn handle_action(
             FocusedPane::Nicklist => state.nicklist_down(),
             FocusedPane::BufferTree => {
                 state.next_buffer();
-                sync_active_buffer(client, state).await;
+                sync_active_buffer(client, state, history_tx).await;
             }
             FocusedPane::Chat => state.input.history_next(),
         },
@@ -215,7 +275,7 @@ pub async fn handle_action(
                     state.ensure_buffer(&network, &nick);
                     state.select_buffer(BufferId::new(&network, &nick));
                     state.focused_pane = FocusedPane::Chat;
-                    sync_active_buffer(client, state).await;
+                    sync_active_buffer(client, state, history_tx).await;
                 }
             }
             FocusedPane::BufferTree => {
@@ -223,12 +283,12 @@ pub async fn handle_action(
             }
             FocusedPane::Chat => {
                 if let Some(line) = state.input.take_submit() {
-                    execute_input_line(&line, state, client, registry).await;
+                    execute_input_line(&line, state, client, registry, history_tx).await;
                 }
             }
         },
         Action::RunCommand(cmd) => {
-            execute_input_line(&cmd, state, client, registry).await;
+            execute_input_line(&cmd, state, client, registry, history_tx).await;
         }
         Action::MarkRead => {
             mark_active_read(client, state).await;
@@ -240,13 +300,13 @@ pub async fn handle_action(
             match buf.kind {
                 BufferKind::Server => {
                     state.pending_close = None;
-                    state.status_notice = Some("Cannot close server buffer".into());
+                    state.set_transient_notice("Cannot close server buffer", TRANSIENT_NOTICE_TTL);
                 }
                 BufferKind::Channel | BufferKind::Query => {
                     let id = buf.id.clone();
                     let label = buf.display_name.clone();
                     state.pending_close = Some(id);
-                    state.status_notice = Some(format!(
+                    state.set_persistent_notice(format!(
                         "Close {label}? Press Ctrl+Y to confirm (any other key to cancel)"
                     ));
                 }
@@ -256,7 +316,7 @@ pub async fn handle_action(
             let Some(id) = state.pending_close.take() else {
                 return;
             };
-            state.status_notice = None;
+            state.clear_notice();
             let Some((kind, display_name)) = state
                 .buffers
                 .get(&id)
@@ -304,6 +364,7 @@ async fn execute_input_line(
     state: &mut AppState,
     client: &IpcClient,
     registry: &CommandRegistry,
+    history_tx: Option<&HistoryTaskTx>,
 ) {
     match registry.parse_input(line, state) {
         Ok(CommandOutcome::Rpc { method, params }) => {
@@ -314,7 +375,7 @@ async fn execute_input_line(
         Ok(CommandOutcome::OpenQuery { network, target }) => {
             state.ensure_buffer(&network, &target);
             state.select_buffer(BufferId::new(&network, &target));
-            sync_active_buffer(client, state).await;
+            sync_active_buffer(client, state, history_tx).await;
         }
         Ok(CommandOutcome::ClearBuffer) => {
             if let Some(buf) = state.current_buffer_mut() {
@@ -362,7 +423,7 @@ async fn execute_input_line(
         }
         Ok(CommandOutcome::LoadHistory(count)) => {
             let limit = count.unwrap_or_else(|| state.layout.history_page_size.max(1));
-            load_older_history(client, state, limit, true).await;
+            load_older_history(client, state, limit, true, history_tx).await;
         }
         Ok(CommandOutcome::Help(topic)) => match topic {
             Some(cmd) => {
@@ -391,7 +452,11 @@ async fn execute_input_line(
     }
 }
 
-async fn bootstrap_state(client: &IpcClient, state: &mut AppState) {
+async fn bootstrap_state(
+    client: &IpcClient,
+    state: &mut AppState,
+    history_tx: Option<&HistoryTaskTx>,
+) {
     if let Ok(list) = client
         .call::<_, NetworkListResult>(methods::NETWORK_LIST, &json!({}))
         .await
@@ -404,7 +469,7 @@ async fn bootstrap_state(client: &IpcClient, state: &mut AppState) {
     {
         state.apply_channel_list(chans);
     }
-    sync_active_buffer(client, state).await;
+    sync_active_buffer(client, state, history_tx).await;
 }
 
 fn active_buffer_needs_history(state: &AppState) -> bool {
@@ -420,7 +485,11 @@ fn active_buffer_needs_history(state: &AppState) -> bool {
         .is_some_and(|b| !b.history_loaded && !b.history_exhausted && !b.loading_history)
 }
 
-async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
+async fn sync_active_buffer(
+    client: &IpcClient,
+    state: &mut AppState,
+    history_tx: Option<&HistoryTaskTx>,
+) {
     let Some(id) = state.active_buffer.clone() else {
         return;
     };
@@ -454,33 +523,28 @@ async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
         if let Some(buf) = state.buffers.get_mut(&id) {
             buf.loading_history = true;
         }
-        if let Ok(hist) = client
-            .call::<_, HistoryFetchResult>(
-                methods::HISTORY_FETCH,
-                &HistoryFetchParams {
-                    network: id.network.clone(),
-                    target: id.target.clone(),
-                    before_id: None,
-                    after_id: None,
-                    before_ts_ms: None,
-                    after_ts_ms: None,
-                    limit,
-                },
-            )
-            .await
-        {
-            if let Some(buf) = state.buffers.get_mut(&id) {
-                buf.prepend_history(hist.messages, limit);
-            }
-        } else if let Some(buf) = state.buffers.get_mut(&id) {
-            buf.loading_history = false;
-        }
+        let params = HistoryFetchParams {
+            network: id.network.clone(),
+            target: id.target.clone(),
+            before_id: None,
+            after_id: None,
+            before_ts_ms: None,
+            after_ts_ms: None,
+            limit,
+        };
+        dispatch_history_fetch(client, state, id, params, limit, false, history_tx).await;
     }
 
     mark_active_read(client, state).await;
 }
 
-async fn load_older_history(client: &IpcClient, state: &mut AppState, limit: usize, verbose: bool) {
+async fn load_older_history(
+    client: &IpcClient,
+    state: &mut AppState,
+    limit: usize,
+    verbose: bool,
+    history_tx: Option<&HistoryTaskTx>,
+) {
     let Some(id) = state.active_buffer.clone() else {
         return;
     };
@@ -494,7 +558,14 @@ async fn load_older_history(client: &IpcClient, state: &mut AppState, limit: usi
         Some(buf) => {
             if buf.history_exhausted {
                 if verbose {
-                    state.status_notice = Some("Beginning of history reached".into());
+                    state
+                        .set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
+                }
+                return;
+            }
+            if buf.loading_history {
+                if verbose {
+                    state.set_persistent_notice("Loading older history...");
                 }
                 return;
             }
@@ -510,39 +581,94 @@ async fn load_older_history(client: &IpcClient, state: &mut AppState, limit: usi
         None => return,
     };
 
-    if let Ok(hist) = client
-        .call::<_, HistoryFetchResult>(
-            methods::HISTORY_FETCH,
-            &HistoryFetchParams {
-                network: id.network.clone(),
-                target: id.target.clone(),
-                before_id,
-                after_id: None,
-                before_ts_ms,
-                after_ts_ms: None,
+    if verbose {
+        state.set_persistent_notice("Loading older history...");
+    }
+
+    let params = HistoryFetchParams {
+        network: id.network.clone(),
+        target: id.target.clone(),
+        before_id,
+        after_id: None,
+        before_ts_ms,
+        after_ts_ms: None,
+        limit,
+    };
+    dispatch_history_fetch(client, state, id, params, limit, verbose, history_tx).await;
+}
+
+async fn dispatch_history_fetch(
+    client: &IpcClient,
+    state: &mut AppState,
+    buffer_id: BufferId,
+    params: HistoryFetchParams,
+    limit: usize,
+    verbose: bool,
+    history_tx: Option<&HistoryTaskTx>,
+) {
+    if let Some(tx) = history_tx {
+        let client = client.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .call::<_, HistoryFetchResult>(methods::HISTORY_FETCH, &params)
+                .await;
+            let _ = tx.send(HistoryFetchOutcome {
+                buffer_id,
                 limit,
+                verbose,
+                result,
+            });
+        });
+    } else {
+        let result = client
+            .call::<_, HistoryFetchResult>(methods::HISTORY_FETCH, &params)
+            .await;
+        apply_history_outcome(
+            state,
+            HistoryFetchOutcome {
+                buffer_id,
+                limit,
+                verbose,
+                result,
             },
-        )
-        .await
-    {
-        let fetched = hist.messages.len();
-        let exhausted = fetched < limit;
-        if let Some(buf) = state.buffers.get_mut(&id) {
-            buf.prepend_history(hist.messages, limit);
-        }
-        if verbose {
-            if fetched == 0 {
-                state.status_notice = Some("Beginning of history reached".into());
-            } else if exhausted {
-                state.status_notice = Some(format!(
-                    "Loaded {fetched} older message(s) (beginning of history)"
-                ));
-            } else {
-                state.status_notice = Some(format!("Loaded {fetched} older message(s)"));
+        );
+    }
+}
+
+fn apply_history_outcome(state: &mut AppState, outcome: HistoryFetchOutcome) {
+    match outcome.result {
+        Ok(hist) => {
+            let fetched = hist.messages.len();
+            let exhausted = fetched < outcome.limit;
+            if let Some(buf) = state.buffers.get_mut(&outcome.buffer_id) {
+                buf.prepend_history(hist.messages, outcome.limit);
+            }
+            if outcome.verbose {
+                if fetched == 0 {
+                    state
+                        .set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
+                } else if exhausted {
+                    state.set_transient_notice(
+                        format!("Loaded {fetched} older message(s) (beginning of history)"),
+                        TRANSIENT_NOTICE_TTL,
+                    );
+                } else {
+                    state.set_transient_notice(
+                        format!("Loaded {fetched} older message(s)"),
+                        TRANSIENT_NOTICE_TTL,
+                    );
+                }
+            } else if state.status_notice.as_deref() == Some("Loading older history...") {
+                state.clear_notice();
             }
         }
-    } else if let Some(buf) = state.buffers.get_mut(&id) {
-        buf.loading_history = false;
+        Err(e) => {
+            if let Some(buf) = state.buffers.get_mut(&outcome.buffer_id) {
+                buf.loading_history = false;
+            }
+            state.set_transient_notice(format!("History error: {e}"), TRANSIENT_NOTICE_TTL);
+        }
     }
 }
 

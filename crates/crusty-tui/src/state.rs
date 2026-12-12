@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use crusty_ipc::{
     ChannelListResult, ChannelMemberDto, ChannelNamesResult, ConnectionPhaseDto, EventEnvelope,
@@ -85,6 +87,8 @@ pub struct BufferState {
     pub has_highlight: bool,
     pub last_read_index: Option<usize>,
     pub scroll_offset: usize,
+    /// Last rendered maximum scroll offset (in wrapped visual rows), updated by `ui::draw`.
+    pub last_max_scroll: Cell<usize>,
     pub selected_nick_index: usize,
     pub history_loaded: bool,
     pub history_exhausted: bool,
@@ -108,6 +112,7 @@ impl BufferState {
             has_highlight: false,
             last_read_index: None,
             scroll_offset: 0,
+            last_max_scroll: Cell::new(0),
             selected_nick_index: 0,
             history_loaded: false,
             history_exhausted: false,
@@ -143,25 +148,28 @@ impl BufferState {
         }
         let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
         for r in rows {
-            let dup = self.messages.iter().any(|m| {
+            if let Some(existing) = self.messages.iter_mut().find(|m| {
                 m.id == Some(r.id)
                     || (m.id.is_none()
                         && m.sender == r.sender_nick
                         && m.kind == r.kind
                         && m.text == r.body
                         && (m.ts_ms - r.ts_ms).abs() <= 5_000)
-            });
-            if !dup {
-                incoming.push(DisplayMessage {
-                    id: Some(r.id),
-                    ts_ms: r.ts_ms,
-                    sender: r.sender_nick,
-                    kind: r.kind,
-                    text: r.body,
-                    is_highlight: r.is_highlight,
-                    is_echo: false,
-                });
+            }) {
+                if existing.id.is_none() {
+                    existing.id = Some(r.id);
+                }
+                continue;
             }
+            incoming.push(DisplayMessage {
+                id: Some(r.id),
+                ts_ms: r.ts_ms,
+                sender: r.sender_nick,
+                kind: r.kind,
+                text: r.body,
+                is_highlight: r.is_highlight,
+                is_echo: false,
+            });
         }
         let added = incoming.len();
         if added > 0 {
@@ -415,6 +423,8 @@ pub struct AppState {
     pub pending_close: Option<BufferId>,
     pub input: InputState,
     pub status_notice: Option<String>,
+    /// Optional auto-clear deadline for transient status notices.
+    pub status_notice_expires_at: Option<Instant>,
     pub last_seq: u64,
     pub should_quit: bool,
     pub should_detach: bool,
@@ -433,6 +443,7 @@ impl AppState {
             pending_close: None,
             input: InputState::default(),
             status_notice: None,
+            status_notice_expires_at: None,
             last_seq: 0,
             should_quit: false,
             should_detach: false,
@@ -966,7 +977,39 @@ impl AppState {
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.mark_read();
         }
+        if self.status_notice_expires_at.is_some() {
+            self.clear_notice();
+        }
         self.normalize_focus();
+    }
+
+    /// Sets a transient status bar notice that auto-clears after `ttl`.
+    pub fn set_transient_notice(&mut self, notice: impl Into<String>, ttl: Duration) {
+        self.status_notice = Some(notice.into());
+        self.status_notice_expires_at = Some(Instant::now() + ttl);
+    }
+
+    /// Sets a persistent status bar notice (cleared explicitly).
+    pub fn set_persistent_notice(&mut self, notice: impl Into<String>) {
+        self.status_notice = Some(notice.into());
+        self.status_notice_expires_at = None;
+    }
+
+    /// Clears the current status bar notice and any pending expiration timer.
+    pub fn clear_notice(&mut self) {
+        self.status_notice = None;
+        self.status_notice_expires_at = None;
+    }
+
+    /// Clears the status bar notice if its expiration deadline has passed.
+    pub fn clear_expired_notice(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.status_notice_expires_at {
+            if now >= deadline {
+                self.clear_notice();
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns the ordered list of currently navigable panes (`BufferTree`, `Chat`, `Nicklist`).

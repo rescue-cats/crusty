@@ -100,8 +100,26 @@ impl AsyncWrite for BoxedStream {
     }
 }
 
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Establishes an IRC transport stream (Plain TCP, TLS, SOCKS5, or TLS-over-SOCKS5).
 pub async fn connect(config: &TransportConfig) -> Result<BoxedStream, TransportError> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_inner(config))
+        .await
+        .map_err(|_| {
+            TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "connection to {}:{} timed out after {}s",
+                    config.host,
+                    config.port,
+                    CONNECT_TIMEOUT.as_secs()
+                ),
+            ))
+        })?
+}
+
+async fn connect_inner(config: &TransportConfig) -> Result<BoxedStream, TransportError> {
     let tcp = if let Some(ref socks) = config.socks5 {
         let mut stream = TcpStream::connect(&socks.proxy_addr).await?;
         socks5_handshake(&mut stream, &config.host, config.port, socks.auth.as_ref()).await?;
@@ -109,6 +127,8 @@ pub async fn connect(config: &TransportConfig) -> Result<BoxedStream, TransportE
     } else {
         TcpStream::connect((config.host.as_str(), config.port)).await?
     };
+
+    let _ = tcp.set_nodelay(true);
 
     if let Some(ref tls_cfg) = config.tls {
         let client_config = build_tls_client_config(tls_cfg)?;

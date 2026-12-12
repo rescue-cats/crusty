@@ -15,7 +15,9 @@ use crusty_ipc::{
     RpcError, RpcRequest, RpcResponse, SessionHelloParams, SessionHelloResult, SessionPingResult,
     SessionSubscribeParams, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
 };
-use crusty_storage::{HistoryCursor, ReadMarker, SearchFilter, StoredId, StoredMessage};
+use crusty_storage::{
+    HistoryCursor, MessageKind, ReadMarker, SearchFilter, StoredId, StoredMessage,
+};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -460,11 +462,7 @@ async fn dispatch_rpc_inner(
         methods::MESSAGE_SEND => {
             let p: MessageSendParams = parse_params(req.params)?;
             ctx.networks
-                .send_message(
-                    &p.network,
-                    Message::new("PRIVMSG", vec![p.target, p.text]),
-                    Priority::Interactive,
-                )
+                .send_chat_message(&p.network, p.target, MessageKind::Privmsg, p.text)
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             to_json(&MessageSendResult { msgid: None })
@@ -472,24 +470,15 @@ async fn dispatch_rpc_inner(
         methods::MESSAGE_NOTICE => {
             let p: MessageNoticeParams = parse_params(req.params)?;
             ctx.networks
-                .send_message(
-                    &p.network,
-                    Message::new("NOTICE", vec![p.target, p.text]),
-                    Priority::Interactive,
-                )
+                .send_chat_message(&p.network, p.target, MessageKind::Notice, p.text)
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             to_json(&MessageSendResult { msgid: None })
         }
         methods::MESSAGE_ACTION => {
             let p: MessageActionParams = parse_params(req.params)?;
-            let body = CtcpMessage::Action(p.text).to_wire();
             ctx.networks
-                .send_message(
-                    &p.network,
-                    Message::new("PRIVMSG", vec![p.target, body]),
-                    Priority::Interactive,
-                )
+                .send_chat_message(&p.network, p.target, MessageKind::Action, p.text)
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             to_json(&MessageSendResult { msgid: None })

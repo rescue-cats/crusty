@@ -526,6 +526,13 @@ impl NetworkState {
             CapAction::Wait => {}
             CapAction::Send(msgs) => tr.outbound.extend(msgs),
             CapAction::NegotiationReady { sasl_available } => {
+                let active: Vec<String> = self.cap.active().keys().cloned().collect();
+                if !active.is_empty() {
+                    tr.events.push(CoreEvent::CapUpdated {
+                        added: active,
+                        removed: Vec::new(),
+                    });
+                }
                 if sasl_available {
                     if let Some(ref mut sasl) = self.sasl {
                         // Validate advertised mechanisms if the server provided a list.

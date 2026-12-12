@@ -1,9 +1,12 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{split, AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 
-use crate::error::{CoreError, ProtocolError};
+use crate::error::{CoreError, ProtocolError, TransportError};
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const QUIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 use crate::queue::{FloodConfig, Priority, QueuePoll, SendQueue};
 use crate::reconnect::{KeepaliveAction, KeepaliveConfig, KeepaliveWatchdog, ReconnectPolicy};
 use crate::state::{CoreEvent, IdentityConfig, NetworkState};
@@ -89,7 +92,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
             // Drain any immediately ready outbound messages first.
             let next_send_sleep = match self.queue.poll_ready(Instant::now()) {
                 QueuePoll::Ready(msg) => {
-                    self.writer.write_message(&msg).await?;
+                    tokio::time::timeout(WRITE_TIMEOUT, self.writer.write_message(&msg))
+                        .await
+                        .map_err(|_| {
+                            CoreError::Transport(TransportError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "IRC socket write timed out",
+                            )))
+                        })??;
                     continue;
                 }
                 QueuePoll::Wait(dur) => Some(tokio::time::sleep(dur)),
@@ -130,8 +140,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                         Some(SessionCommand::Quit(reason)) => {
                             let quit_reason = reason.unwrap_or_else(|| "Leaving".into());
                             let quit_msg = Message::new("QUIT", vec![quit_reason]);
-                            let _ = self.writer.write_message(&quit_msg).await;
-                            let _ = self.writer.shutdown().await;
+                            let _ = tokio::time::timeout(
+                                QUIT_WRITE_TIMEOUT,
+                                self.writer.write_message(&quit_msg),
+                            )
+                            .await;
+                            let _ =
+                                tokio::time::timeout(QUIT_WRITE_TIMEOUT, self.writer.shutdown())
+                                    .await;
                             let _ = event_tx.send(self.state.set_disconnected(false)).await;
                             return Ok(());
                         }
