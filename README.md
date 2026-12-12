@@ -40,7 +40,7 @@ channels = ["#rust"]
 
 > Secrets use `{ env = "..." }`, `{ file = "..." }`, or `{ command = [...] }`. Plaintext strings are rejected unless `allow_plaintext_secrets = true` is explicitly set at the top of `daemon.toml`.
 
-History is persisted on disk at `~/.local/share/crusty/crusty.db` (`$XDG_DATA_HOME/crusty/crusty.db`).
+History is persisted on disk as one WAL-mode SQLite database per network under `~/.config/crusty/logs/` (`<network>.db`, `<network>.db-wal`, `<network>.db-shm`, respecting `$XDG_CONFIG_HOME` or `[storage] db_dir`).
 
 ## Run Locally
 
@@ -69,7 +69,7 @@ docker run --rm -it \
 
 ## Quick Reference
 
-- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/clear`, `/connect`, `/disconnect`, `/detach`, `/quit`
+- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/motd [server]`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/clear`, `/connect`, `/disconnect`, `/detach`, `/quit`
 - **Keys:** `Alt+Left`/`Alt+Right` (switch panes), `Up`/`Down` + `Enter` in nicklist (open DM) or server buffer (collapse/expand network), `Ctrl+N`/`Ctrl+P` (next/prev buffer), `Alt+A` (jump to next unread/mention), `Ctrl+X` then `Ctrl+Y` (close channel/DM), `Ctrl+L` (mark read), `PageUp`/`PageDown` (scroll & lazy-load history), `Tab`/`Shift+Tab` (cycle completions)
 
 ## Tests & Quality Gates

@@ -34,6 +34,7 @@ pub mod methods {
     pub const NETWORK_DISCONNECT: &str = "network.disconnect";
     pub const NETWORK_ADD: &str = "network.add";
     pub const NETWORK_REMOVE: &str = "network.remove";
+    pub const NETWORK_MOTD: &str = "network.motd";
 
     // channel.*
     pub const CHANNEL_LIST: &str = "channel.list";
@@ -216,6 +217,13 @@ pub struct NetworkAddParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkRemoveParams {
     pub network: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkMotdParams {
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 // -----------------------------------------------------------------------------

@@ -18,8 +18,8 @@ pub use dto::{
     HistoryMessageDto, HistorySearchParams, HistorySearchResult, IpcEvent, MessageActionParams,
     MessageCtcpParams, MessageNoticeParams, MessageRawParams, MessageSendParams, MessageSendResult,
     NetworkAddParams, NetworkConnectParams, NetworkDisconnectParams, NetworkListResult,
-    NetworkRemoveParams, NetworkSummary, NickAwayParams, NickChangeParams, NickWhoisParams,
-    ReadMarkerDto, SessionHelloParams, SessionHelloResult, SessionPingResult,
+    NetworkMotdParams, NetworkRemoveParams, NetworkSummary, NickAwayParams, NickChangeParams,
+    NickWhoisParams, ReadMarkerDto, SessionHelloParams, SessionHelloResult, SessionPingResult,
     SessionSubscribeParams, SubscriptionFilter, PROTOCOL_VERSION,
 };
 pub use error::{error_code, IpcError, RpcError};

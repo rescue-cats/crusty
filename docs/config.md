@@ -17,7 +17,7 @@ Configuration is **strictly split** so headless hosts only need `daemon.toml` an
 | :--- | :--- | :--- |
 | Daemon config | `$XDG_CONFIG_HOME/crusty/daemon.toml` (`~/.config/crusty/daemon.toml`) | `--config` / `CRUSTY_DAEMON_CONFIG` |
 | TUI config | `$XDG_CONFIG_HOME/crusty/tui.toml` (`~/.config/crusty/tui.toml`) | `--config` / `CRUSTY_TUI_CONFIG` |
-| SQLite DB | `$XDG_DATA_HOME/crusty/crusty.db` | `storage.db_path` |
+| SQLite DB dir (per-network `<net>.db`) | `$XDG_CONFIG_HOME/crusty/logs/` (`~/.config/crusty/logs/`) | `storage.db_dir` (legacy single-file: `storage.db_path`) |
 | Flat-file logs | `$XDG_DATA_HOME/crusty/logs/` | `logging.dir` |
 | IPC Unix socket | `$XDG_RUNTIME_DIR/crusty/crustyd.sock` (fallback: `/tmp/crusty-$UID/crustyd.sock`) | `--socket` / `CRUSTY_SOCKET` |
 | Daemon PID file | `$XDG_RUNTIME_DIR/crusty/crustyd.pid` | `--pid-file` |
@@ -50,7 +50,7 @@ unix_socket = "$XDG_RUNTIME_DIR/crusty/crustyd.sock"
 # auth_token = { env = "CRUSTY_IPC_TOKEN" }
 
 [storage]
-db_path = "$XDG_DATA_HOME/crusty/crusty.db"
+db_dir = "$XDG_CONFIG_HOME/crusty/logs"
 # max_age_days = 365
 
 [logging]

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use crusty_ipc::{
     methods, ChannelJoinParams, ChannelModeParams, ChannelPartParams, ChannelTopicParams,
     HistorySearchParams, MessageActionParams, MessageNoticeParams, MessageRawParams,
-    MessageSendParams, NetworkConnectParams, NetworkDisconnectParams, NickAwayParams,
-    NickChangeParams, NickWhoisParams,
+    MessageSendParams, NetworkConnectParams, NetworkDisconnectParams, NetworkMotdParams,
+    NickAwayParams, NickChangeParams, NickWhoisParams,
 };
 use serde_json::Value;
 
@@ -99,6 +99,11 @@ impl CommandRegistry {
             ("topic", "/topic [new_topic]", "View or set channel topic"),
             ("whois", "/whois <nick>", "Query WHOIS for a nickname"),
             ("away", "/away [message]", "Set or clear away status"),
+            (
+                "motd",
+                "/motd [server]",
+                "Request the server Message of the Day",
+            ),
             ("mode", "/mode [modes...]", "View or set channel/user modes"),
             (
                 "help",
@@ -419,6 +424,11 @@ impl CommandRegistry {
                     Some(rest.to_string())
                 };
                 rpc(methods::NICK_AWAY, NickAwayParams { network, message })
+            }
+            "motd" => {
+                let network = require_network(state)?;
+                let target = rest.split_whitespace().next().map(ToString::to_string);
+                rpc(methods::NETWORK_MOTD, NetworkMotdParams { network, target })
             }
             "mode" => {
                 let modes: Vec<String> = rest.split_whitespace().map(ToString::to_string).collect();
@@ -888,6 +898,24 @@ mod tests {
         assert!(reg.parse_input("/nickserv", &state).is_err());
         assert!(reg.parse_input("/cs", &state).is_err());
         assert!(reg.parse_input("/ms", &state).is_err());
+
+        // /motd [server]
+        let motd_default = reg.parse_input("/motd", &state).unwrap();
+        assert!(matches!(
+            motd_default,
+            CommandOutcome::Rpc { ref method, ref params }
+                if method == methods::NETWORK_MOTD
+                    && params["network"] == "libera"
+                    && params.get("target").is_none()
+        ));
+        let motd_server = reg.parse_input("/motd irc.libera.chat", &state).unwrap();
+        assert!(matches!(
+            motd_server,
+            CommandOutcome::Rpc { ref method, ref params }
+                if method == methods::NETWORK_MOTD
+                    && params["network"] == "libera"
+                    && params["target"] == "irc.libera.chat"
+        ));
 
         // Tab complete slash command
         let (txt, _) = complete_input("/jo", 3, &state, &reg).unwrap();

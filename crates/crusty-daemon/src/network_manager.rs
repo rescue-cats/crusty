@@ -488,7 +488,9 @@ impl NetworkManager {
             (snap.nick.clone(), snap.active_caps.contains("echo-message"))
         };
 
-        if !has_echo {
+        // Do not synthesize a local echo when the server supports `echo-message` OR when
+        // messaging our own nick (IRC servers always deliver self-PMs back to the sender).
+        if !has_echo && !target.eq_ignore_ascii_case(&nick) {
             let target_kind = if target.starts_with('#') || target.starts_with('&') {
                 TargetKind::Channel
             } else {

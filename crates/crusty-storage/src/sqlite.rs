@@ -15,11 +15,12 @@ use crate::types::{
 };
 
 /// Current forward-only SQLite schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_indexes.sql")),
+    (3, include_str!("../migrations/0003_unique_msgid.sql")),
 ];
 
 const WORKER_CHANNEL_CAPACITY: usize = 1024;
@@ -68,7 +69,225 @@ enum WorkerCmd {
 
 enum OpenTarget {
     File(PathBuf),
+    Directory(PathBuf),
     Memory,
+}
+
+enum StorageEngine {
+    Single(Connection),
+    PerNetwork {
+        dir: PathBuf,
+        conns: BTreeMap<String, Connection>,
+    },
+}
+
+impl StorageEngine {
+    fn init(target: OpenTarget) -> Result<Self, StorageError> {
+        match target {
+            OpenTarget::File(path) => Ok(Self::Single(init_connection(OpenTarget::File(path))?)),
+            OpenTarget::Memory => Ok(Self::Single(init_connection(OpenTarget::Memory)?)),
+            OpenTarget::Directory(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                Ok(Self::PerNetwork {
+                    dir,
+                    conns: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    fn network_file_key(network: &str) -> String {
+        crate::sink::sanitize_path_segment(network).to_ascii_lowercase()
+    }
+
+    fn network_db_path(dir: &Path, key: &str) -> PathBuf {
+        dir.join(format!("{key}.db"))
+    }
+
+    fn get_or_open_network(&mut self, network: &str) -> Result<&mut Connection, StorageError> {
+        match self {
+            Self::Single(conn) => Ok(conn),
+            Self::PerNetwork { dir, conns } => {
+                let key = Self::network_file_key(network);
+                if !conns.contains_key(&key) {
+                    let path = Self::network_db_path(dir, &key);
+                    let conn = init_connection(OpenTarget::File(path))?;
+                    conns.insert(key.clone(), conn);
+                }
+                Ok(conns.get_mut(&key).expect("just inserted"))
+            }
+        }
+    }
+
+    fn get_existing_network(
+        &mut self,
+        network: &str,
+    ) -> Result<Option<&mut Connection>, StorageError> {
+        match self {
+            Self::Single(conn) => Ok(Some(conn)),
+            Self::PerNetwork { dir, conns } => {
+                let key = Self::network_file_key(network);
+                if !conns.contains_key(&key) {
+                    let path = Self::network_db_path(dir, &key);
+                    if !path.exists() {
+                        return Ok(None);
+                    }
+                    let conn = init_connection(OpenTarget::File(path))?;
+                    conns.insert(key.clone(), conn);
+                }
+                Ok(conns.get_mut(&key))
+            }
+        }
+    }
+
+    fn open_all_existing(&mut self) -> Result<(), StorageError> {
+        let Self::PerNetwork { dir, conns } = self else {
+            return Ok(());
+        };
+        if !dir.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("db") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let key = stem.to_ascii_lowercase();
+                    if let std::collections::btree_map::Entry::Vacant(e) = conns.entry(key) {
+                        let conn = init_connection(OpenTarget::File(path))?;
+                        e.insert(conn);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_batch(&mut self, msgs: &[NewMessage]) -> Result<Vec<StoredId>, StorageError> {
+        match self {
+            Self::Single(conn) => db_insert_batch(conn, msgs),
+            Self::PerNetwork { .. } => {
+                let mut grouped: BTreeMap<String, Vec<(usize, &NewMessage)>> = BTreeMap::new();
+                for (idx, msg) in msgs.iter().enumerate() {
+                    grouped
+                        .entry(Self::network_file_key(&msg.network))
+                        .or_default()
+                        .push((idx, msg));
+                }
+                let mut out = vec![StoredId(0); msgs.len()];
+                for (_key, items) in grouped {
+                    let net_name = &items[0].1.network;
+                    let batch: Vec<NewMessage> = items.iter().map(|(_, m)| (*m).clone()).collect();
+                    let conn = self.get_or_open_network(net_name)?;
+                    let ids = db_insert_batch(conn, &batch)?;
+                    for ((orig_idx, _), id) in items.into_iter().zip(ids.into_iter()) {
+                        out[orig_idx] = id;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn fetch_history(
+        &mut self,
+        network: &str,
+        target: &str,
+        cursor: HistoryCursor,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let Some(conn) = self.get_existing_network(network)? else {
+            return Ok(Vec::new());
+        };
+        db_fetch_history(conn, network, target, cursor, limit)
+    }
+
+    fn search_messages(
+        &mut self,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        if let Some(ref net) = filter.network {
+            let Some(conn) = self.get_existing_network(net)? else {
+                return Ok(Vec::new());
+            };
+            return db_search_messages(conn, query, filter, limit);
+        }
+        match self {
+            Self::Single(conn) => db_search_messages(conn, query, filter, limit),
+            Self::PerNetwork { .. } => {
+                self.open_all_existing()?;
+                let Self::PerNetwork { conns, .. } = self else {
+                    unreachable!();
+                };
+                let mut combined = Vec::new();
+                for conn in conns.values() {
+                    combined.extend(db_search_messages(conn, query, filter, limit)?);
+                }
+                combined.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.0.cmp(&a.id.0)));
+                combined.truncate(limit);
+                Ok(combined)
+            }
+        }
+    }
+
+    fn get_read_marker(
+        &mut self,
+        network: &str,
+        target: &str,
+    ) -> Result<Option<ReadMarker>, StorageError> {
+        let Some(conn) = self.get_existing_network(network)? else {
+            return Ok(None);
+        };
+        db_get_read_marker(conn, network, target)
+    }
+
+    fn set_read_marker(&mut self, marker: &ReadMarker) -> Result<(), StorageError> {
+        let conn = self.get_or_open_network(&marker.network)?;
+        db_set_read_marker(conn, marker)
+    }
+
+    fn list_targets(
+        &mut self,
+        network: &str,
+        since_ts_ms: Option<i64>,
+    ) -> Result<Vec<TargetSummary>, StorageError> {
+        let Some(conn) = self.get_existing_network(network)? else {
+            return Ok(Vec::new());
+        };
+        db_list_targets(conn, network, since_ts_ms)
+    }
+
+    fn prune(&mut self, policy: &RetentionPolicy, now_ms: i64) -> Result<u64, StorageError> {
+        match self {
+            Self::Single(conn) => db_prune(conn, policy, now_ms),
+            Self::PerNetwork { .. } => {
+                self.open_all_existing()?;
+                let Self::PerNetwork { conns, .. } = self else {
+                    unreachable!();
+                };
+                let mut total = 0u64;
+                for conn in conns.values_mut() {
+                    total += db_prune(conn, policy, now_ms)?;
+                }
+                Ok(total)
+            }
+        }
+    }
+
+    fn schema_version(&self) -> Result<u32, StorageError> {
+        match self {
+            Self::Single(conn) => db_schema_version(conn),
+            Self::PerNetwork { conns, .. } => {
+                if let Some(conn) = conns.values().next() {
+                    db_schema_version(conn)
+                } else {
+                    Ok(SCHEMA_VERSION)
+                }
+            }
+        }
+    }
 }
 
 /// Async handle to a SQLite + FTS5 storage worker (WAL mode, forward-only migrations).
@@ -80,7 +299,7 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    /// Opens (or creates) a SQLite database at `path`, applies WAL pragmas, and runs migrations.
+    /// Opens (or creates) a single SQLite database at `path`, applies WAL pragmas, and runs migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -89,6 +308,13 @@ impl SqliteStorage {
             }
         }
         Self::spawn(OpenTarget::File(path))
+    }
+
+    /// Opens a directory storing one WAL-mode SQLite database per network (`<dir>/<network>.db`).
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        Self::spawn(OpenTarget::Directory(dir))
     }
 
     /// Opens an in-memory SQLite database (`:memory:`) for fast, deterministic tests.
@@ -103,10 +329,10 @@ impl SqliteStorage {
         std::thread::Builder::new()
             .name("crusty-sqlite".into())
             .spawn(move || {
-                let mut conn = match init_connection(target) {
-                    Ok(c) => {
+                let mut engine = match StorageEngine::init(target) {
+                    Ok(e) => {
                         let _ = init_tx.send(Ok(()));
-                        c
+                        e
                     }
                     Err(e) => {
                         let _ = init_tx.send(Err(e));
@@ -117,7 +343,7 @@ impl SqliteStorage {
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
                         WorkerCmd::InsertBatch { msgs, reply } => {
-                            let _ = reply.send(db_insert_batch(&mut conn, &msgs));
+                            let _ = reply.send(engine.insert_batch(&msgs));
                         }
                         WorkerCmd::FetchHistory {
                             network,
@@ -126,8 +352,8 @@ impl SqliteStorage {
                             limit,
                             reply,
                         } => {
-                            let _ = reply
-                                .send(db_fetch_history(&conn, &network, &target, cursor, limit));
+                            let _ =
+                                reply.send(engine.fetch_history(&network, &target, cursor, limit));
                         }
                         WorkerCmd::SearchMessages {
                             query,
@@ -135,34 +361,34 @@ impl SqliteStorage {
                             limit,
                             reply,
                         } => {
-                            let _ = reply.send(db_search_messages(&conn, &query, &filter, limit));
+                            let _ = reply.send(engine.search_messages(&query, &filter, limit));
                         }
                         WorkerCmd::GetReadMarker {
                             network,
                             target,
                             reply,
                         } => {
-                            let _ = reply.send(db_get_read_marker(&conn, &network, &target));
+                            let _ = reply.send(engine.get_read_marker(&network, &target));
                         }
                         WorkerCmd::SetReadMarker { marker, reply } => {
-                            let _ = reply.send(db_set_read_marker(&mut conn, &marker));
+                            let _ = reply.send(engine.set_read_marker(&marker));
                         }
                         WorkerCmd::ListTargets {
                             network,
                             since_ts_ms,
                             reply,
                         } => {
-                            let _ = reply.send(db_list_targets(&conn, &network, since_ts_ms));
+                            let _ = reply.send(engine.list_targets(&network, since_ts_ms));
                         }
                         WorkerCmd::Prune {
                             policy,
                             now_ms,
                             reply,
                         } => {
-                            let _ = reply.send(db_prune(&mut conn, &policy, now_ms));
+                            let _ = reply.send(engine.prune(&policy, now_ms));
                         }
                         WorkerCmd::SchemaVersion { reply } => {
-                            let _ = reply.send(db_schema_version(&conn));
+                            let _ = reply.send(engine.schema_version());
                         }
                     }
                 }
@@ -305,6 +531,11 @@ fn init_connection(target: OpenTarget) -> Result<Connection, StorageError> {
     let mut conn = match target {
         OpenTarget::File(path) => Connection::open(path)?,
         OpenTarget::Memory => Connection::open_in_memory()?,
+        OpenTarget::Directory(_) => {
+            return Err(StorageError::InvalidInput(
+                "init_connection requires a file or memory target".into(),
+            ));
+        }
     };
 
     conn.execute_batch(
@@ -421,14 +652,14 @@ fn db_insert_batch(
             Some(serde_json::to_string(&msg.tags)?)
         };
 
-        {
+        let row_id = {
             let mut insert_stmt = tx.prepare_cached(
-                "INSERT INTO messages (
+                "INSERT OR IGNORE INTO messages (
                     network_id, target_id, ts_ms, msgid, kind,
                     sender_nick, sender_mask, account, body, tags_json, is_highlight
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
-            insert_stmt.execute(params![
+            let changed = insert_stmt.execute(params![
                 net_id,
                 target_id,
                 msg.ts_ms,
@@ -441,9 +672,19 @@ fn db_insert_batch(
                 tags_json,
                 i64::from(msg.is_highlight),
             ])?;
-        }
-        let row_id = tx.last_insert_rowid();
-        latest_by_target.insert(target_id, row_id);
+            if changed > 0 {
+                let id = tx.last_insert_rowid();
+                latest_by_target.insert(target_id, id);
+                id
+            } else if let Some(ref mid) = msg.msgid {
+                let mut lookup = tx.prepare_cached(
+                    "SELECT id FROM messages WHERE network_id = ?1 AND msgid = ?2",
+                )?;
+                lookup.query_row(params![net_id, mid], |r| r.get(0))?
+            } else {
+                tx.last_insert_rowid()
+            }
+        };
         ids.push(StoredId(row_id));
     }
 
@@ -1051,5 +1292,90 @@ mod tests {
         assert_eq!(deleted, 1);
         let targets_after = db.list_targets("libera", None).await.unwrap();
         assert_eq!(targets_after[0].last_message_id, None);
+    }
+
+    #[tokio::test]
+    async fn msgid_deduplication_is_idempotent() {
+        let db = SqliteStorage::open_in_memory().unwrap();
+        let m1 = sample_msg("#rust", 1_000, "alice", "hello");
+        let m2 = sample_msg("#rust", 1_000, "alice", "hello"); // same msgid "m-1000"
+
+        let ids = db.insert_batch(vec![m1.clone(), m2]).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+
+        let id3 = db.insert_message(m1).await.unwrap();
+        assert_eq!(id3, ids[0]);
+
+        let hist = db
+            .fetch_history("libera", "#rust", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(hist.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn per_network_sqlite_dir_creates_separate_dbs_and_searches_across_them() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logs_dir = dir.path().join("logs");
+
+        {
+            let db = SqliteStorage::open_dir(&logs_dir).unwrap();
+            let mut m_libera = sample_msg("#rust", 1_000, "alice", "rustlang on libera");
+            m_libera.network = "libera".into();
+
+            let mut m_brasirc = sample_msg("#brasil", 2_000, "bob", "rustlang on brasirc");
+            m_brasirc.network = "brasirc".into();
+
+            let ids = db.insert_batch(vec![m_libera, m_brasirc]).await.unwrap();
+            assert_eq!(ids.len(), 2);
+
+            assert!(logs_dir.join("libera.db").exists());
+            assert!(logs_dir.join("brasirc.db").exists());
+            // Querying a network without a DB does not create an empty file.
+            assert!(db
+                .fetch_history("unused", "#test", HistoryCursor::Latest, 10)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(!logs_dir.join("unused.db").exists());
+        }
+
+        // Reopen directory and verify cross-network search + per-network history + prune
+        let db2 = SqliteStorage::open_dir(&logs_dir).unwrap();
+        let libera_hist = db2
+            .fetch_history("libera", "#rust", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(libera_hist.len(), 1);
+        assert_eq!(libera_hist[0].body, "rustlang on libera");
+
+        let brasirc_hist = db2
+            .fetch_history("brasirc", "#brasil", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(brasirc_hist.len(), 1);
+        assert_eq!(brasirc_hist[0].body, "rustlang on brasirc");
+
+        let all_hits = db2
+            .search_messages("rustlang", SearchFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(all_hits.len(), 2);
+        // Sorted newest-first across networks
+        assert_eq!(all_hits[0].network, "brasirc");
+        assert_eq!(all_hits[1].network, "libera");
+
+        let deleted = db2
+            .prune(
+                &RetentionPolicy {
+                    max_age_days: Some(1),
+                    max_messages_per_target: None,
+                },
+                2_000 + 2 * 86_400_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
     }
 }

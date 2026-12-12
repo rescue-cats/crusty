@@ -62,6 +62,11 @@ impl XdgPaths {
     }
 
     #[must_use]
+    pub fn default_db_dir(&self) -> PathBuf {
+        self.config_dir.join("logs")
+    }
+
+    #[must_use]
     pub fn default_db_path(&self) -> PathBuf {
         self.data_dir.join("crusty.db")
     }
@@ -329,6 +334,10 @@ impl Default for IpcConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageConfig {
+    /// Directory storing per-network WAL-mode SQLite databases (`<db_dir>/<network>.db`).
+    /// Defaults to `$XDG_CONFIG_HOME/crusty/logs` (`~/.config/crusty/logs`).
+    pub db_dir: Option<String>,
+    /// Legacy single-file SQLite path override (used only when `db_dir` is unset and `db_path` is set).
     pub db_path: Option<String>,
     pub max_age_days: Option<u32>,
     pub max_messages_per_target: Option<usize>,
@@ -339,6 +348,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            db_dir: None,
             db_path: None,
             max_age_days: None,
             max_messages_per_target: None,

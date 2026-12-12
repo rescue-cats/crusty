@@ -96,6 +96,7 @@ fn sample_state() -> AppState {
         // 2026-12-11T18:01:00Z = 1797012060000 ms
         rust_buf.messages.push(DisplayMessage {
             id: Some(1),
+            msgid: None,
             ts_ms: 1_797_012_060_000,
             sender: Some("bob".into()),
             kind: "privmsg".into(),
@@ -105,6 +106,7 @@ fn sample_state() -> AppState {
         });
         rust_buf.messages.push(DisplayMessage {
             id: Some(2),
+            msgid: None,
             ts_ms: 1_797_012_120_000,
             sender: Some("alice".into()),
             kind: "privmsg".into(),
@@ -115,6 +117,7 @@ fn sample_state() -> AppState {
         rust_buf.last_read_index = Some(2);
         rust_buf.messages.push(DisplayMessage {
             id: Some(3),
+            msgid: None,
             ts_ms: 1_797_012_240_000,
             sender: Some("charlie".into()),
             kind: "privmsg".into(),
@@ -129,6 +132,7 @@ fn sample_state() -> AppState {
     state.buffers.get_mut(&linux_id).unwrap().push_message(
         DisplayMessage {
             id: Some(4),
+            msgid: None,
             ts_ms: 1_797_012_300_000,
             sender: Some("dave".into()),
             kind: "privmsg".into(),
@@ -544,6 +548,7 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
     dm.push_message(
         crusty_tui::state::DisplayMessage {
             id: None,
+            msgid: None,
             ts_ms: 1_700_000_000_000,
             sender: Some("carol".into()),
             kind: "privmsg".into(),
@@ -780,4 +785,104 @@ fn unread_divider_next_unread_collapse_narrow_focus_and_query_msg() {
         }
         other => panic!("expected OpenQuery, got {other:?}"),
     }
+}
+
+#[test]
+fn prepend_history_deduplicates_topic_part_kick_and_msgid() {
+    let mut state = AppState::new(LayoutConfig::default());
+    state.ensure_buffer("libera", "#rust");
+    let rust_id = BufferId::new("libera", "#rust");
+    state.select_buffer(rust_id.clone());
+
+    // Simulate live join + topic + part + msgid privmsg arriving before initial history.fetch completes.
+    state.apply_event(EventEnvelope {
+        seq: 1,
+        ts: "2026-12-12T12:00:00Z".into(),
+        event: IpcEvent::ChannelTopic {
+            network: "libera".into(),
+            channel: "#rust".into(),
+            topic: Some("Welcome to Rust".into()),
+            set_by: None,
+        },
+    });
+    state.apply_event(EventEnvelope {
+        seq: 2,
+        ts: "2026-12-12T12:00:01Z".into(),
+        event: IpcEvent::ChannelParted {
+            network: "libera".into(),
+            channel: "#rust".into(),
+            nick: "bob".into(),
+            reason: Some("brb".into()),
+            is_self: false,
+        },
+    });
+    state.apply_event(EventEnvelope {
+        seq: 3,
+        ts: "2026-12-12T12:00:02Z".into(),
+        event: IpcEvent::MessageReceived {
+            network: "libera".into(),
+            target: "#rust".into(),
+            sender: Some("alice".into()),
+            kind: "privmsg".into(),
+            text: "hello!".into(),
+            msgid: Some("msg-abc".into()),
+            server_time: Some("2026-12-12T12:00:02Z".into()),
+            tags: BTreeMap::new(),
+            is_highlight: false,
+            is_echo: false,
+        },
+    });
+
+    let ts_base = 1_797_076_800_000_i64; // 2026-12-12T12:00:00Z
+    let buf = state.buffers.get_mut(&rust_id).unwrap();
+    buf.prepend_history(
+        vec![
+            crusty_ipc::HistoryMessageDto {
+                id: 10,
+                network: "libera".into(),
+                target: "#rust".into(),
+                ts_ms: ts_base,
+                msgid: None,
+                kind: "topic".into(),
+                sender_nick: None,
+                body: "Welcome to Rust".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 11,
+                network: "libera".into(),
+                target: "#rust".into(),
+                ts_ms: ts_base + 1_000,
+                msgid: None,
+                kind: "part".into(),
+                sender_nick: Some("bob".into()),
+                body: "brb".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 12,
+                network: "libera".into(),
+                target: "#rust".into(),
+                ts_ms: ts_base + 2_000,
+                msgid: Some("msg-abc".into()),
+                kind: "privmsg".into(),
+                sender_nick: Some("alice".into()),
+                body: "hello!".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+        ],
+        50,
+    );
+
+    assert_eq!(
+        buf.messages.len(),
+        3,
+        "topic, part, and msgid privmsg must not be duplicated"
+    );
+    assert_eq!(buf.messages[0].id, Some(10));
+    assert_eq!(buf.messages[1].id, Some(11));
+    assert_eq!(buf.messages[2].id, Some(12));
 }
