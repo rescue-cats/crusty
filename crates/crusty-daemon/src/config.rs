@@ -179,7 +179,9 @@ impl SecretSource {
                     DaemonError::Secret("secret command array must not be empty".into())
                 })?;
                 let mut cmd = tokio::process::Command::new(prog);
-                cmd.args(args);
+                cmd.args(args)
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true);
                 let output = tokio::time::timeout(SECRET_CMD_TIMEOUT, cmd.output())
                     .await
                     .map_err(|_| {
@@ -194,8 +196,15 @@ impl SecretSource {
                         ))
                     })?;
                 if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let detail = stderr.trim();
+                    let suffix = if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    };
                     return Err(DaemonError::Secret(format!(
-                        "secret command '{prog}' exited with status {}",
+                        "secret command '{prog}' exited with status {}{suffix}",
                         output.status
                     )));
                 }

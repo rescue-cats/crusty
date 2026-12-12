@@ -13,7 +13,7 @@ use crusty_ipc::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::config::{TuiConfig, XdgTuiPaths};
@@ -127,7 +127,11 @@ impl IpcClient {
                             }
                             Ok(Some(WireFrame::Notification(notif))) if notif.method == methods::EVENT_PUSH => {
                                 if let Ok(env) = serde_json::from_value::<EventEnvelope>(notif.params) {
-                                    let _ = event_tx.send(env).await;
+                                    // Non-blocking try_send prevents a burst of push events from
+                                    // deadlocking concurrent RPC responses on the same multiplexer.
+                                    if let Err(mpsc::error::TrySendError::Full(_)) = event_tx.try_send(env) {
+                                        tracing::warn!("TUI event channel full; dropping push event");
+                                    }
                                 }
                             }
                             Ok(Some(_)) => {}
@@ -184,8 +188,10 @@ impl IpcClient {
                 let conn = match connect_unix(&sock_path).await {
                     Ok(c) => c,
                     Err(_) if cfg.connection.auto_spawn => {
-                        spawn_local_daemon(&cfg.connection.daemon_bin, &sock_path, persist).await?;
-                        wait_for_unix_socket(&sock_path, AUTO_SPAWN_WAIT).await?
+                        let mut child =
+                            spawn_local_daemon(&cfg.connection.daemon_bin, &sock_path, persist)
+                                .await?;
+                        wait_for_unix_socket(&sock_path, AUTO_SPAWN_WAIT, &mut child).await?
                     }
                     Err(e) => return Err(TuiError::Ipc(e)),
                 };
@@ -232,20 +238,27 @@ impl IpcClient {
             )));
         }
 
-        let resp = tokio::time::timeout(RPC_TIMEOUT, rx)
-            .await
-            .map_err(|_| {
-                TuiError::Ipc(crusty_ipc::IpcError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("RPC '{method}' timed out"),
-                )))
-            })?
-            .map_err(|_| {
-                TuiError::Ipc(crusty_ipc::IpcError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "IPC connection closed before response",
-                )))
-            })?;
+        let resp = match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&id);
+                return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "IPC connection closed before response",
+                    ),
+                )));
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("RPC '{method}' timed out"),
+                    ),
+                )));
+            }
+        };
 
         if let Some(err) = resp.error {
             return Err(TuiError::Rpc(err));
@@ -258,7 +271,7 @@ async fn spawn_local_daemon(
     daemon_bin: &str,
     sock_path: &std::path::Path,
     persist: bool,
-) -> Result<(), TuiError> {
+) -> Result<tokio::process::Child, TuiError> {
     let mut cmd = tokio::process::Command::new(daemon_bin);
     cmd.arg("--socket").arg(sock_path);
     if !persist {
@@ -266,22 +279,40 @@ async fn spawn_local_daemon(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     cmd.spawn()
-        .map_err(|e| TuiError::SpawnDaemon(format!("could not spawn '{daemon_bin}': {e}")))?;
-    Ok(())
+        .map_err(|e| TuiError::SpawnDaemon(format!("could not spawn '{daemon_bin}': {e}")))
+}
+
+async fn read_child_stderr(child: &mut tokio::process::Child) -> String {
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::with_capacity(1024);
+    let _ = tokio::time::timeout(Duration::from_millis(200), stderr.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 async fn wait_for_unix_socket(
     sock_path: &std::path::Path,
     timeout: Duration,
+    child: &mut tokio::process::Child,
 ) -> Result<IpcConnection<tokio::net::UnixStream>, TuiError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match connect_unix(sock_path).await {
             Ok(conn) => return Ok(conn),
             Err(e) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let stderr = read_child_stderr(child).await;
+                    let detail = if stderr.is_empty() {
+                        format!("crustyd exited early with {status}")
+                    } else {
+                        format!("crustyd exited early with {status}: {stderr}")
+                    };
+                    return Err(TuiError::SpawnDaemon(detail));
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(TuiError::SpawnDaemon(format!(
                         "timed out waiting for crustyd socket '{}': {e}",

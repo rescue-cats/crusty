@@ -221,7 +221,10 @@ async fn run_worker_loop(
                     Some(WorkerCmd::Persist(msg)) => {
                         pending.push(*msg);
                         if pending.len() >= batch_size {
-                            let _ = flush_batch(&mut pending, &backend, &sinks, false).await;
+                            if let Err(e) = flush_batch(&mut pending, &backend, &sinks, false).await
+                            {
+                                tracing::error!(error = %e, "storage worker batch flush failed");
+                            }
                         }
                     }
                     Some(WorkerCmd::Flush(reply)) => {
@@ -247,7 +250,9 @@ async fn run_worker_loop(
             }
             _ = ticker.tick() => {
                 if !pending.is_empty() {
-                    let _ = flush_batch(&mut pending, &backend, &sinks, false).await;
+                    if let Err(e) = flush_batch(&mut pending, &backend, &sinks, true).await {
+                        tracing::error!(error = %e, "storage worker periodic flush failed");
+                    }
                 }
             }
         }
@@ -261,14 +266,20 @@ async fn flush_batch(
     flush_sinks: bool,
 ) -> Result<(), DaemonError> {
     if !pending.is_empty() {
-        let batch = std::mem::take(pending);
-        let ids = backend
-            .insert_batch(batch.clone())
-            .await
-            .map_err(DaemonError::Storage)?;
-
         let active_sinks = sinks.read().await.clone();
-        if !active_sinks.is_empty() {
+        if active_sinks.is_empty() {
+            let batch = std::mem::take(pending);
+            backend
+                .insert_batch(batch)
+                .await
+                .map_err(DaemonError::Storage)?;
+        } else {
+            let batch = std::mem::take(pending);
+            let ids = backend
+                .insert_batch(batch.clone())
+                .await
+                .map_err(DaemonError::Storage)?;
+
             for (msg, id) in batch.into_iter().zip(ids.into_iter()) {
                 let stored = StoredMessage {
                     id,

@@ -1,7 +1,20 @@
 use std::io;
+use std::sync::Once;
 use std::time::Duration;
 
 const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            prev(info);
+        }));
+    });
+}
 
 use crossterm::event::{Event, EventStream};
 use crossterm::execute;
@@ -55,6 +68,7 @@ pub async fn run_interactive(
     bootstrap_state(&client, &mut state, Some(&history_tx)).await;
 
     // Install terminal restore guard & panic hook
+    install_terminal_panic_hook();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -99,8 +113,12 @@ pub async fn run_interactive(
                         }
                     }
                     None => {
-                        state.status_notice = Some("Disconnected from crustyd".into());
-                        break;
+                        return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                            std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "disconnected from crustyd",
+                            ),
+                        )));
                     }
                 }
             }

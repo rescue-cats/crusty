@@ -15,9 +15,12 @@ use crate::types::{
 };
 
 /// Current forward-only SQLite schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_indexes.sql")),
+];
 
 const WORKER_CHANNEL_CAPACITY: usize = 1024;
 
@@ -401,6 +404,7 @@ fn db_insert_batch(
     let tx = conn.transaction()?;
     let now_ms = now_utc_ms();
     let mut ids = Vec::with_capacity(msgs.len());
+    let mut latest_by_target: BTreeMap<i64, i64> = BTreeMap::new();
 
     for msg in msgs {
         let net_id = upsert_network(&tx, &msg.network, now_ms)?;
@@ -417,12 +421,14 @@ fn db_insert_batch(
             Some(serde_json::to_string(&msg.tags)?)
         };
 
-        tx.execute(
-            "INSERT INTO messages (
-                network_id, target_id, ts_ms, msgid, kind,
-                sender_nick, sender_mask, account, body, tags_json, is_highlight
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT INTO messages (
+                    network_id, target_id, ts_ms, msgid, kind,
+                    sender_nick, sender_mask, account, body, tags_json, is_highlight
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            insert_stmt.execute(params![
                 net_id,
                 target_id,
                 msg.ts_ms,
@@ -434,14 +440,19 @@ fn db_insert_batch(
                 msg.body,
                 tags_json,
                 i64::from(msg.is_highlight),
-            ],
-        )?;
+            ])?;
+        }
         let row_id = tx.last_insert_rowid();
-        tx.execute(
-            "UPDATE targets SET last_message_id = ?1 WHERE id = ?2",
-            params![row_id, target_id],
-        )?;
+        latest_by_target.insert(target_id, row_id);
         ids.push(StoredId(row_id));
+    }
+
+    {
+        let mut upd_stmt =
+            tx.prepare_cached("UPDATE targets SET last_message_id = ?1 WHERE id = ?2")?;
+        for (target_id, row_id) in latest_by_target {
+            upd_stmt.execute(params![row_id, target_id])?;
+        }
     }
 
     tx.commit()?;
@@ -589,16 +600,19 @@ fn db_fetch_history(
     Ok(rows)
 }
 
-fn db_search_messages(
+fn quote_fts5_literal(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_fts_query(
     conn: &Connection,
-    query: &str,
+    fts_expr: &str,
     filter: &SearchFilter,
     limit: usize,
-) -> Result<Vec<StoredMessage>, StorageError> {
-    if query.trim().is_empty() || limit == 0 {
-        return Ok(Vec::new());
-    }
-
+) -> Result<Vec<StoredMessage>, rusqlite::Error> {
     let mut sql = format!(
         "SELECT {SELECT_MESSAGE_COLUMNS}
          FROM messages_fts f
@@ -608,7 +622,7 @@ fn db_search_messages(
          WHERE messages_fts MATCH ?1"
     );
 
-    let mut bind_values: Vec<rusqlite::types::Value> = vec![query.to_string().into()];
+    let mut bind_values: Vec<rusqlite::types::Value> = vec![fts_expr.to_string().into()];
 
     if let Some(ref net) = filter.network {
         bind_values.push(net.clone().into());
@@ -620,7 +634,10 @@ fn db_search_messages(
     }
     if let Some(ref sender) = filter.sender_nick {
         bind_values.push(sender.clone().into());
-        sql.push_str(&format!(" AND m.sender_nick = ?{}", bind_values.len()));
+        sql.push_str(&format!(
+            " AND m.sender_nick = ?{} COLLATE NOCASE",
+            bind_values.len()
+        ));
     }
     if let Some(since) = filter.since_ts_ms {
         bind_values.push(since.into());
@@ -642,6 +659,30 @@ fn db_search_messages(
         .query_map(params_from_iter(bind_values), row_to_stored_message)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn db_search_messages(
+    conn: &Connection,
+    query: &str,
+    filter: &SearchFilter,
+    limit: usize,
+) -> Result<Vec<StoredMessage>, StorageError> {
+    if query.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    match run_fts_query(conn, query, filter, limit) {
+        Ok(rows) => Ok(rows),
+        Err(_) => {
+            // Fall back to quoted literal token search when user input contains punctuation
+            // or FTS5 column/operator syntax (e.g. `https://...`, `foo-bar`, `c++`).
+            let escaped = quote_fts5_literal(query);
+            if escaped.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(run_fts_query(conn, &escaped, filter, limit)?)
+        }
+    }
 }
 
 fn db_get_read_marker(
@@ -678,13 +719,26 @@ fn db_set_read_marker(conn: &mut Connection, marker: &ReadMarker) -> Result<(), 
     let tx = conn.transaction()?;
     let now_ms = now_utc_ms();
     let net_id = upsert_network(&tx, &marker.network, now_ms)?;
-    let target_id = upsert_target(
-        &tx,
-        net_id,
-        &marker.target,
-        &marker.target,
-        TargetKind::Channel,
-    )?;
+    // Preserve existing target display_name and kind instead of clobbering with lowercase/Channel.
+    let existing_target_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM targets WHERE network_id = ?1 AND name = ?2",
+            params![net_id, &marker.target],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let target_id = match existing_target_id {
+        Some(id) => id,
+        None => {
+            let inferred_kind = if marker.target.starts_with('#') || marker.target.starts_with('&')
+            {
+                TargetKind::Channel
+            } else {
+                TargetKind::Query
+            };
+            upsert_target(&tx, net_id, &marker.target, &marker.target, inferred_kind)?
+        }
+    };
 
     tx.execute(
         "INSERT INTO read_markers (
@@ -779,6 +833,16 @@ fn db_prune(
             )?;
             deleted += n as u64;
         }
+    }
+
+    if deleted > 0 {
+        tx.execute(
+            "UPDATE targets
+             SET last_message_id = (
+                 SELECT MAX(id) FROM messages WHERE target_id = targets.id
+             )",
+            [],
+        )?;
     }
 
     tx.commit()?;
@@ -932,5 +996,60 @@ mod tests {
             .unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].body, "persisted");
+    }
+
+    #[tokio::test]
+    async fn fts5_punctuation_search_read_marker_preservation_and_prune_last_msg() {
+        let db = SqliteStorage::open_in_memory().unwrap();
+        let mut dm = sample_msg(
+            "Alice",
+            1_000,
+            "Alice",
+            "check https://example.com/foo-bar c++",
+        );
+        dm.target_kind = TargetKind::Query;
+        db.insert_message(dm).await.unwrap();
+
+        // FTS5 punctuation queries must not fail with syntax errors
+        let hits = db
+            .search_messages("https://example.com/foo-bar", SearchFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let hits_cpp = db
+            .search_messages("c++", SearchFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits_cpp.len(), 1);
+
+        // set_read_marker must preserve target display_name ("Alice") and TargetKind::Query
+        db.set_read_marker(ReadMarker {
+            network: "libera".into(),
+            target: "alice".into(),
+            last_read_ts_ms: 1_000,
+            last_read_msg_id: None,
+            updated_at_ms: 2_000,
+        })
+        .await
+        .unwrap();
+        let targets = db.list_targets("libera", None).await.unwrap();
+        assert_eq!(targets[0].display_name, "Alice");
+        assert_eq!(targets[0].kind, TargetKind::Query);
+
+        // Pruning all messages must clear stale last_message_id on targets
+        let deleted = db
+            .prune(
+                &RetentionPolicy {
+                    max_age_days: Some(1),
+                    max_messages_per_target: None,
+                },
+                1_000 + 2 * 86_400_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let targets_after = db.list_targets("libera", None).await.unwrap();
+        assert_eq!(targets_after[0].last_message_id, None);
     }
 }

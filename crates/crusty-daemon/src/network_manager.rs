@@ -255,13 +255,32 @@ impl NetworkManager {
             let entry = guard
                 .get(name)
                 .ok_or_else(|| DaemonError::NetworkNotFound(name.to_string()))?;
-            if entry.ctrl_tx.is_some() {
+            if entry.ctrl_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                 return Ok(());
             }
             (entry.config.clone(), Arc::clone(&entry.snapshot))
         };
 
-        let conn_cfg = cfg.to_connection_config(&self.xdg, allow_plaintext).await?;
+        let conn_cfg = match cfg.to_connection_config(&self.xdg, allow_plaintext).await {
+            Ok(c) => c,
+            Err(e) => {
+                publish_server_notice(
+                    &self.event_bus,
+                    name,
+                    "CONFIG_ERR",
+                    format!("Failed to prepare connection: {e}"),
+                );
+                return Err(e);
+            }
+        };
+
+        let mut guard = self.networks.write().await;
+        let Some(entry) = guard.get_mut(name) else {
+            return Err(DaemonError::NetworkNotFound(name.to_string()));
+        };
+        if entry.ctrl_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return Ok(());
+        }
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(SESSION_CMD_CAPACITY);
         let net_name = name.to_string();
@@ -277,11 +296,8 @@ impl NetworkManager {
             storage, connector,
         ));
 
-        let mut guard = self.networks.write().await;
-        if let Some(entry) = guard.get_mut(name) {
-            entry.ctrl_tx = Some(ctrl_tx);
-            entry.task = Some(task);
-        }
+        entry.ctrl_tx = Some(ctrl_tx);
+        entry.task = Some(task);
         Ok(())
     }
 
@@ -598,18 +614,55 @@ impl NetworkManager {
         Ok(members)
     }
 
-    /// Gracefully sends `QUIT` to all connected networks with a bounded timeout.
+    /// Gracefully sends `QUIT` to all connected networks concurrently with a bounded timeout.
     pub async fn shutdown_all(&self, quit_reason: Option<String>, timeout: Duration) {
-        let names: Vec<String> = {
-            let guard = self.networks.read().await;
-            guard.keys().cloned().collect()
+        let running: Vec<_> = {
+            let mut guard = self.networks.write().await;
+            guard
+                .iter_mut()
+                .map(|(name, entry)| {
+                    (
+                        name.clone(),
+                        entry.ctrl_tx.take(),
+                        entry.task.take(),
+                        Arc::clone(&entry.snapshot),
+                    )
+                })
+                .collect()
         };
+
+        let mut handles = Vec::with_capacity(running.len());
+        for (name, ctrl_tx, task, snapshot) in running {
+            if let Some(tx) = ctrl_tx {
+                let _ = tx.try_send(SupervisorControl::Disconnect {
+                    reason: quit_reason.clone(),
+                    done: None,
+                });
+            }
+            if let Some(handle) = task {
+                handles.push((name, handle, snapshot));
+            }
+        }
+
         let _ = tokio::time::timeout(timeout, async {
-            for name in names {
-                let _ = self.disconnect_network(&name, quit_reason.clone()).await;
+            for (_, handle, _) in &mut handles {
+                let _ = handle.await;
             }
         })
         .await;
+
+        for (name, handle, snapshot) in handles {
+            if !handle.is_finished() {
+                handle.abort();
+                update_phase(
+                    &name,
+                    ConnectionPhase::Disconnected,
+                    &snapshot,
+                    &self.event_bus,
+                )
+                .await;
+            }
+        }
     }
 }
 
@@ -642,10 +695,44 @@ async fn run_network_supervisor(
         )
         .await;
 
-        let stream = match connector.connect(&net_name, &conn_cfg.transport).await {
+        let connect_res = tokio::select! {
+            res = connector.connect(&net_name, &conn_cfg.transport) => Some(res),
+            maybe_ctrl = ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(SupervisorControl::Disconnect { done, .. }) => {
+                        update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
+                        if let Some(tx) = done {
+                            let _ = tx.send(());
+                        }
+                        return;
+                    }
+                    None => {
+                        update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
+                        return;
+                    }
+                    Some(SupervisorControl::UpdateHighlights(pats)) => {
+                        matcher.set_patterns(&pats);
+                        None
+                    }
+                    Some(SupervisorControl::Send(_)) => None,
+                }
+            }
+        };
+
+        let Some(connect_res) = connect_res else {
+            continue;
+        };
+
+        let stream = match connect_res {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(network = %net_name, error = %e, "IRC connection failed");
+                publish_server_notice(
+                    &event_bus,
+                    &net_name,
+                    "CONNECT_ERR",
+                    format!("Connection failed: {e}"),
+                );
                 let Some(delay) = backoff.next_delay(Some(&e), std::time::Instant::now()) else {
                     update_phase(
                         &net_name,
@@ -663,27 +750,17 @@ async fn run_network_supervisor(
                     &event_bus,
                 )
                 .await;
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => continue,
-                    maybe_ctrl = ctrl_rx.recv() => {
-                        match maybe_ctrl {
-                            Some(SupervisorControl::Disconnect { done, .. }) => {
-                                update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
-                                if let Some(tx) = done {
-                                    let _ = tx.send(());
-                                }
-                                return;
-                            }
-                            None => {
-                                update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
-                                return;
-                            }
-                            Some(SupervisorControl::UpdateHighlights(pats)) => {
-                                matcher.set_patterns(&pats);
-                            }
-                            Some(SupervisorControl::Send(_)) => {}
-                        }
-                    }
+                if !wait_backoff(
+                    delay,
+                    &mut ctrl_rx,
+                    &mut matcher,
+                    &net_name,
+                    &snapshot,
+                    &event_bus,
+                )
+                .await
+                {
+                    return;
                 }
                 continue;
             }
@@ -840,6 +917,12 @@ async fn run_network_supervisor(
             }
             Err(CoreError::Auth(auth_err)) => {
                 tracing::error!(network = %net_name, error = %auth_err, "fatal auth error; stopping reconnect");
+                publish_server_notice(
+                    &event_bus,
+                    &net_name,
+                    "AUTH_ERR",
+                    format!("Authentication failed: {auth_err}"),
+                );
                 update_phase(
                     &net_name,
                     ConnectionPhase::Disconnected,
@@ -850,6 +933,12 @@ async fn run_network_supervisor(
                 return;
             }
             Err(err) => {
+                publish_server_notice(
+                    &event_bus,
+                    &net_name,
+                    "SESSION_ERR",
+                    format!("Connection lost: {err}"),
+                );
                 let Some(delay) = backoff.next_delay(Some(&err), std::time::Instant::now()) else {
                     tracing::error!(network = %net_name, error = %err, "stopping reconnect");
                     update_phase(
@@ -869,27 +958,63 @@ async fn run_network_supervisor(
                     &event_bus,
                 )
                 .await;
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => continue,
-                    maybe_ctrl = ctrl_rx.recv() => {
-                        match maybe_ctrl {
-                            Some(SupervisorControl::Disconnect { done, .. }) => {
-                                update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
-                                if let Some(tx) = done {
-                                    let _ = tx.send(());
-                                }
-                                return;
-                            }
-                            None => {
-                                update_phase(&net_name, ConnectionPhase::Disconnected, &snapshot, &event_bus).await;
-                                return;
-                            }
-                            Some(SupervisorControl::UpdateHighlights(pats)) => {
-                                matcher.set_patterns(&pats);
-                            }
-                            Some(SupervisorControl::Send(_)) => {}
+                if !wait_backoff(
+                    delay,
+                    &mut ctrl_rx,
+                    &mut matcher,
+                    &net_name,
+                    &snapshot,
+                    &event_bus,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn publish_server_notice(event_bus: &EventBus, net_name: &str, code: &str, text: String) {
+    event_bus.publish(IpcEvent::ServerReply {
+        network: net_name.to_string(),
+        target: Some("*server*".into()),
+        code: code.to_string(),
+        text,
+    });
+}
+
+/// Sleeps for the full reconnect backoff `delay` while continuing to handle non-fatal
+/// control messages (`UpdateHighlights`, `Send`). Returns `false` if disconnected.
+async fn wait_backoff(
+    delay: Duration,
+    ctrl_rx: &mut mpsc::Receiver<SupervisorControl>,
+    matcher: &mut HighlightMatcher,
+    net_name: &str,
+    snapshot: &Arc<RwLock<NetworkSnapshot>>,
+    event_bus: &EventBus,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return true,
+            maybe_ctrl = ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(SupervisorControl::Disconnect { done, .. }) => {
+                        update_phase(net_name, ConnectionPhase::Disconnected, snapshot, event_bus).await;
+                        if let Some(tx) = done {
+                            let _ = tx.send(());
                         }
+                        return false;
                     }
+                    None => {
+                        update_phase(net_name, ConnectionPhase::Disconnected, snapshot, event_bus).await;
+                        return false;
+                    }
+                    Some(SupervisorControl::UpdateHighlights(pats)) => {
+                        matcher.set_patterns(&pats);
+                    }
+                    Some(SupervisorControl::Send(_)) => {}
                 }
             }
         }
