@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.pid
+logs/
+.DS_Store
+.env
+.env.*

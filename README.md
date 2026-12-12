@@ -69,8 +69,8 @@ docker run --rm -it \
 
 ## Quick Reference
 
-- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/query`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/mode`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/disconnect`, `/detach`, `/quit`
-- **Keys:** `Alt+Left`/`Alt+Right` (switch panes), `Up`/`Down` + `Enter` in nicklist (open DM), `Ctrl+N`/`Ctrl+P` (next/prev buffer), `Ctrl+X` then `Ctrl+Y` (close channel/DM), `PageUp`/`PageDown` (scroll & lazy-load history), `Tab`/`Shift+Tab` (cycle completions)
+- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/clear`, `/connect`, `/disconnect`, `/detach`, `/quit`
+- **Keys:** `Alt+Left`/`Alt+Right` (switch panes), `Up`/`Down` + `Enter` in nicklist (open DM) or server buffer (collapse/expand network), `Ctrl+N`/`Ctrl+P` (next/prev buffer), `Alt+A` (jump to next unread/mention), `Ctrl+X` then `Ctrl+Y` (close channel/DM), `Ctrl+L` (mark read), `PageUp`/`PageDown` (scroll & lazy-load history), `Tab`/`Shift+Tab` (cycle completions)
 
 ## Tests & Quality Gates
 
@@ -80,6 +80,7 @@ DOCKER_BUILDKIT=1 docker build --target test -t crusty-test:local .
 
 # Live E2E suite against Dockerized Ergo IRCd
 DOCKER_BUILDKIT=1 docker build --target e2e -t crusty-e2e:local .
+docker run --rm --network host -e ERGO_ADDR=127.0.0.1:6667 crusty-e2e:local
 ```
 
 See [docs/index.md](docs/index.md) for architecture, protocol, IPC, storage, and configuration specs.
