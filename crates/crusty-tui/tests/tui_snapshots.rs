@@ -704,6 +704,11 @@ async fn scroll_up_clamps_to_max_scroll_and_fetches_at_top() {
         .status_notice
         .as_deref()
         .is_some_and(|s| s.contains("beginning of history")));
+    let expires_at = state
+        .status_notice_expires_at
+        .expect("transient history notice should have an expiration deadline");
+    assert!(state.clear_expired_notice(expires_at));
+    assert!(state.status_notice.is_none());
 
     drop(client);
     server_task.await.unwrap();

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use crusty_ipc::{
     ChannelListResult, ChannelMemberDto, ChannelNamesResult, ConnectionPhaseDto, EventEnvelope,
@@ -422,6 +423,8 @@ pub struct AppState {
     pub pending_close: Option<BufferId>,
     pub input: InputState,
     pub status_notice: Option<String>,
+    /// Optional auto-clear deadline for transient status notices.
+    pub status_notice_expires_at: Option<Instant>,
     pub last_seq: u64,
     pub should_quit: bool,
     pub should_detach: bool,
@@ -440,6 +443,7 @@ impl AppState {
             pending_close: None,
             input: InputState::default(),
             status_notice: None,
+            status_notice_expires_at: None,
             last_seq: 0,
             should_quit: false,
             should_detach: false,
@@ -973,7 +977,39 @@ impl AppState {
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.mark_read();
         }
+        if self.status_notice_expires_at.is_some() {
+            self.clear_notice();
+        }
         self.normalize_focus();
+    }
+
+    /// Sets a transient status bar notice that auto-clears after `ttl`.
+    pub fn set_transient_notice(&mut self, notice: impl Into<String>, ttl: Duration) {
+        self.status_notice = Some(notice.into());
+        self.status_notice_expires_at = Some(Instant::now() + ttl);
+    }
+
+    /// Sets a persistent status bar notice (cleared explicitly).
+    pub fn set_persistent_notice(&mut self, notice: impl Into<String>) {
+        self.status_notice = Some(notice.into());
+        self.status_notice_expires_at = None;
+    }
+
+    /// Clears the current status bar notice and any pending expiration timer.
+    pub fn clear_notice(&mut self) {
+        self.status_notice = None;
+        self.status_notice_expires_at = None;
+    }
+
+    /// Clears the status bar notice if its expiration deadline has passed.
+    pub fn clear_expired_notice(&mut self, now: Instant) -> bool {
+        if let Some(deadline) = self.status_notice_expires_at {
+            if now >= deadline {
+                self.clear_notice();
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns the ordered list of currently navigable panes (`BufferTree`, `Chat`, `Nicklist`).

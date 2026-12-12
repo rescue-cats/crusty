@@ -1,4 +1,7 @@
 use std::io;
+use std::time::Duration;
+
+const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
 
 use crossterm::event::{Event, EventStream};
 use crossterm::execute;
@@ -106,6 +109,16 @@ pub async fn run_interactive(
                     apply_history_outcome(&mut state, outcome);
                 }
             }
+            _ = async {
+                match state.status_notice_expires_at {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                state.clear_expired_notice(std::time::Instant::now());
+            }
         }
     }
 
@@ -135,7 +148,7 @@ async fn handle_action_inner(
         Action::CloseBufferConfirm | Action::CloseBufferStart
     ) && state.pending_close.take().is_some()
     {
-        state.status_notice = None;
+        state.clear_notice();
     }
 
     match action {
@@ -188,9 +201,9 @@ async fn handle_action_inner(
                 }
             }
             if hit_exhausted {
-                state.status_notice = Some("Beginning of history reached".into());
+                state.set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
             } else if already_loading {
-                state.status_notice = Some("Loading older history...".into());
+                state.set_persistent_notice("Loading older history...");
             } else if should_fetch {
                 let limit = state.layout.history_page_size.max(1);
                 load_older_history(client, state, limit, true, history_tx).await;
@@ -287,13 +300,13 @@ async fn handle_action_inner(
             match buf.kind {
                 BufferKind::Server => {
                     state.pending_close = None;
-                    state.status_notice = Some("Cannot close server buffer".into());
+                    state.set_transient_notice("Cannot close server buffer", TRANSIENT_NOTICE_TTL);
                 }
                 BufferKind::Channel | BufferKind::Query => {
                     let id = buf.id.clone();
                     let label = buf.display_name.clone();
                     state.pending_close = Some(id);
-                    state.status_notice = Some(format!(
+                    state.set_persistent_notice(format!(
                         "Close {label}? Press Ctrl+Y to confirm (any other key to cancel)"
                     ));
                 }
@@ -303,7 +316,7 @@ async fn handle_action_inner(
             let Some(id) = state.pending_close.take() else {
                 return;
             };
-            state.status_notice = None;
+            state.clear_notice();
             let Some((kind, display_name)) = state
                 .buffers
                 .get(&id)
@@ -545,13 +558,14 @@ async fn load_older_history(
         Some(buf) => {
             if buf.history_exhausted {
                 if verbose {
-                    state.status_notice = Some("Beginning of history reached".into());
+                    state
+                        .set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
                 }
                 return;
             }
             if buf.loading_history {
                 if verbose {
-                    state.status_notice = Some("Loading older history...".into());
+                    state.set_persistent_notice("Loading older history...");
                 }
                 return;
             }
@@ -568,7 +582,7 @@ async fn load_older_history(
     };
 
     if verbose {
-        state.status_notice = Some("Loading older history...".into());
+        state.set_persistent_notice("Loading older history...");
     }
 
     let params = HistoryFetchParams {
@@ -632,23 +646,28 @@ fn apply_history_outcome(state: &mut AppState, outcome: HistoryFetchOutcome) {
             }
             if outcome.verbose {
                 if fetched == 0 {
-                    state.status_notice = Some("Beginning of history reached".into());
+                    state
+                        .set_transient_notice("Beginning of history reached", TRANSIENT_NOTICE_TTL);
                 } else if exhausted {
-                    state.status_notice = Some(format!(
-                        "Loaded {fetched} older message(s) (beginning of history)"
-                    ));
+                    state.set_transient_notice(
+                        format!("Loaded {fetched} older message(s) (beginning of history)"),
+                        TRANSIENT_NOTICE_TTL,
+                    );
                 } else {
-                    state.status_notice = Some(format!("Loaded {fetched} older message(s)"));
+                    state.set_transient_notice(
+                        format!("Loaded {fetched} older message(s)"),
+                        TRANSIENT_NOTICE_TTL,
+                    );
                 }
             } else if state.status_notice.as_deref() == Some("Loading older history...") {
-                state.status_notice = None;
+                state.clear_notice();
             }
         }
         Err(e) => {
             if let Some(buf) = state.buffers.get_mut(&outcome.buffer_id) {
                 buf.loading_history = false;
             }
-            state.status_notice = Some(format!("History error: {e}"));
+            state.set_transient_notice(format!("History error: {e}"), TRANSIENT_NOTICE_TTL);
         }
     }
 }
