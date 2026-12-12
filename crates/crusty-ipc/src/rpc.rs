@@ -78,10 +78,22 @@ impl RpcRequest {
 pub struct RpcResponse {
     pub jsonrpc: String,
     pub id: RequestId,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some_value"
+    )]
     pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Preserves explicit `"result": null` as `Some(Value::Null)` instead of `None`.
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl RpcResponse {
@@ -210,6 +222,11 @@ mod tests {
             WireFrame::Response(RpcResponse::ok(RequestId::Int(1), &json!({"ok": true})).unwrap());
         let raw = resp.to_json_string().unwrap();
         assert_eq!(WireFrame::from_json_str(&raw).unwrap(), resp);
+
+        // Explicit `"result": null` must round-trip cleanly per JSON-RPC 2.0
+        let null_resp = WireFrame::Response(RpcResponse::ok(RequestId::Int(2), &()).unwrap());
+        let raw_null = null_resp.to_json_string().unwrap();
+        assert_eq!(WireFrame::from_json_str(&raw_null).unwrap(), null_resp);
 
         let notif =
             WireFrame::Notification(RpcNotification::typed("event", &json!({"seq": 1})).unwrap());

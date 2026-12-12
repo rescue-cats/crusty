@@ -42,6 +42,6 @@ mod tests {
         let banner = daemon_banner();
         assert!(banner.contains("crustyd"));
         assert!(banner.contains("ipc=1.0"));
-        assert!(banner.contains("schema=1"));
+        assert!(banner.contains(&format!("schema={}", crusty_storage::SCHEMA_VERSION)));
     }
 }

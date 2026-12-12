@@ -59,8 +59,11 @@ struct SinkKey {
     target: String,
 }
 
+const MAX_OPEN_FILES: usize = 64;
+
 struct OpenLogFile {
     date: Date,
+    last_used: u64,
     writer: BufWriter<File>,
 }
 
@@ -68,6 +71,7 @@ struct RotatingSinkInner {
     base_dir: PathBuf,
     extension: &'static str,
     files: HashMap<SinkKey, OpenLogFile>,
+    tick: u64,
 }
 
 impl RotatingSinkInner {
@@ -76,6 +80,7 @@ impl RotatingSinkInner {
             base_dir,
             extension,
             files: HashMap::new(),
+            tick: 0,
         }
     }
 
@@ -86,6 +91,9 @@ impl RotatingSinkInner {
         date: Date,
         line: &str,
     ) -> Result<(), StorageError> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+
         let safe_net = sanitize_path_segment(network);
         let safe_target = sanitize_path_segment(target);
         let key = SinkKey {
@@ -102,6 +110,19 @@ impl RotatingSinkInner {
             if let Some(mut prev) = self.files.remove(&key) {
                 prev.writer.flush()?;
             }
+            // Evict least-recently-used file handle when at capacity to prevent FD exhaustion.
+            if self.files.len() >= MAX_OPEN_FILES {
+                if let Some(lru_key) = self
+                    .files
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(mut evicted) = self.files.remove(&lru_key) {
+                        let _ = evicted.writer.flush();
+                    }
+                }
+            }
             let dir = self.base_dir.join(&safe_net).join(&safe_target);
             std::fs::create_dir_all(&dir)?;
             let filename = format!("{}.{}", format_ymd(date), self.extension);
@@ -114,20 +135,30 @@ impl RotatingSinkInner {
                 key.clone(),
                 OpenLogFile {
                     date,
+                    last_used: now_tick,
                     writer: BufWriter::new(file),
                 },
             );
         }
 
         let open = self.files.get_mut(&key).expect("just inserted");
+        open.last_used = now_tick;
         open.writer.write_all(line.as_bytes())?;
         open.writer.write_all(b"\n")?;
         Ok(())
     }
 
     fn flush_all(&mut self) -> Result<(), StorageError> {
+        let mut first_err: Option<std::io::Error> = None;
         for open in self.files.values_mut() {
-            open.writer.flush()?;
+            if let Err(e) = open.writer.flush() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err.into());
         }
         Ok(())
     }

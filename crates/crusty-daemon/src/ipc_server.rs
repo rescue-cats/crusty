@@ -534,10 +534,11 @@ async fn dispatch_rpc_inner(
             } else {
                 HistoryCursor::Latest
             };
+            let limit = p.limit.clamp(1, 1000);
             let _ = ctx.storage.flush().await;
             let rows = ctx
                 .storage
-                .fetch_history(&p.network, &p.target.to_ascii_lowercase(), cursor, p.limit)
+                .fetch_history(&p.network, &p.target.to_ascii_lowercase(), cursor, limit)
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             let messages = rows.into_iter().map(stored_to_dto).collect();
@@ -545,6 +546,7 @@ async fn dispatch_rpc_inner(
         }
         methods::HISTORY_SEARCH => {
             let p: HistorySearchParams = parse_params(req.params)?;
+            let limit = p.limit.clamp(1, 500);
             let filter = SearchFilter {
                 network: p.network,
                 target: p.target.map(|t| t.to_ascii_lowercase()),
@@ -552,9 +554,10 @@ async fn dispatch_rpc_inner(
                 since_ts_ms: None,
                 until_ts_ms: None,
             };
+            let _ = ctx.storage.flush().await;
             let rows = ctx
                 .storage
-                .search_messages(&p.query, filter, p.limit)
+                .search_messages(&p.query, filter, limit)
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             let messages = rows.into_iter().map(stored_to_dto).collect();
