@@ -61,6 +61,11 @@ impl CommandRegistry {
             ("me", "/me <action>", "Send a CTCP ACTION message"),
             ("notice", "/notice <target> <text>", "Send a NOTICE message"),
             ("nick", "/nick <new_nick>", "Change your nickname"),
+            (
+                "names",
+                "/names [#channel]",
+                "Fetch user list for a channel",
+            ),
             ("topic", "/topic [new_topic]", "View or set channel topic"),
             ("whois", "/whois <nick>", "Query WHOIS for a nickname"),
             ("away", "/away [message]", "Set or clear away status"),
@@ -256,6 +261,21 @@ impl CommandRegistry {
                     .ok_or_else(|| TuiError::Command("usage: /nick <new_nick>".into()))?
                     .to_string();
                 rpc(methods::NICK_CHANGE, NickChangeParams { network, nick })
+            }
+            "names" => {
+                let network = require_network(state)?;
+                let channel = if let Some(ch) = rest.split_whitespace().next() {
+                    ch.to_string()
+                } else {
+                    require_chat_target(state)?.1
+                };
+                rpc(
+                    methods::MESSAGE_RAW,
+                    MessageRawParams {
+                        network,
+                        line: format!("NAMES {channel}"),
+                    },
+                )
             }
             "topic" => {
                 let (network, channel) = require_chat_target(state)?;
@@ -537,6 +557,20 @@ mod tests {
         assert!(
             matches!(join, CommandOutcome::Rpc { ref method, .. } if method == methods::CHANNEL_JOIN)
         );
+
+        // /names -> message.raw NAMES <#channel> (explicit or active channel)
+        let names_explicit = reg.parse_input("/names #linux", &state).unwrap();
+        assert!(matches!(
+            names_explicit,
+            CommandOutcome::Rpc { ref method, ref params }
+                if method == methods::MESSAGE_RAW && params["line"] == "NAMES #linux"
+        ));
+        let names_current = reg.parse_input("/names", &state).unwrap();
+        assert!(matches!(
+            names_current,
+            CommandOutcome::Rpc { ref method, ref params }
+                if method == methods::MESSAGE_RAW && params["line"] == "NAMES #rust"
+        ));
 
         // /quit -> Quit
         assert_eq!(

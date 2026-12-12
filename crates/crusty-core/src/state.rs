@@ -151,6 +151,10 @@ pub enum CoreEvent {
         channel: String,
         nick: String,
     },
+    ChannelNamesUpdated {
+        channel: String,
+        members: Vec<MemberState>,
+    },
     Privmsg {
         tags: Tags,
         prefix: Option<Prefix>,
@@ -658,6 +662,12 @@ impl NetworkState {
             366 if params.len() >= 2 => {
                 let key = self.isupport.casemapping.fold(&params[1]);
                 self.names_syncing.remove(&key);
+                if let Some(ch) = self.channels.get(&key) {
+                    tr.events.push(CoreEvent::ChannelNamesUpdated {
+                        channel: ch.name.clone(),
+                        members: ch.members.values().cloned().collect(),
+                    });
+                }
             }
             // 433 ERR_NICKNAMEINUSE (auto-fallback during registration)
             433 if self.phase != ConnectionPhase::Registered => {
@@ -1053,6 +1063,19 @@ mod tests {
             .unwrap();
         let ch = state.channel("#RUST").expect("case-insensitive lookup");
         assert_eq!(ch.members["alice"].prefixes, vec!['@', '+']);
+
+        let tr = state
+            .handle_message(
+                Message::parse_str(":srv 366 crusty2 #rust :End of /NAMES list.\r\n").unwrap(),
+                now,
+                "2026Z",
+            )
+            .unwrap();
+        assert!(matches!(
+            tr.events.as_slice(),
+            [CoreEvent::ChannelNamesUpdated { channel, members }]
+                if channel == "#rust" && members.len() == 2
+        ));
 
         // BATCH accumulation
         state

@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use crate::format::parse_irc_text;
 use crate::state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage};
 use crate::theme::Theme;
 
@@ -160,12 +161,14 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
     };
 
     // Topic header
-    let topic_text = match &buf.topic {
-        Some(t) if !t.is_empty() => format!("{} — {t}", buf.display_name),
-        _ => buf.display_name.clone(),
-    };
-    let topic_widget = Paragraph::new(topic_text)
-        .style(Style::default().fg(theme.fg))
+    let topic_style = Style::default().fg(theme.fg);
+    let mut topic_spans = vec![Span::styled(buf.display_name.clone(), topic_style)];
+    if let Some(t) = buf.topic.as_deref().filter(|t| !t.is_empty()) {
+        topic_spans.push(Span::styled(" — ", topic_style));
+        topic_spans.extend(parse_irc_text(t, topic_style));
+    }
+    let topic_widget = Paragraph::new(Line::from(topic_spans))
+        .style(topic_style)
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -247,7 +250,7 @@ fn format_message_line(msg: &DisplayMessage, ts_format: &str, theme: &Theme) -> 
                     .fg(theme.nick_color(nick))
                     .add_modifier(Modifier::ITALIC),
             ));
-            spans.push(Span::styled(msg.text.clone(), body_style));
+            spans.extend(parse_irc_text(&msg.text, body_style));
         }
         "notice" => {
             let nick = msg.sender.as_deref().unwrap_or("server");
@@ -257,7 +260,7 @@ fn format_message_line(msg: &DisplayMessage, ts_format: &str, theme: &Theme) -> 
                     .fg(theme.nick_color(nick))
                     .add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(msg.text.clone(), body_style));
+            spans.extend(parse_irc_text(&msg.text, body_style));
         }
         "privmsg" => {
             if let Some(ref nick) = msg.sender {
@@ -266,10 +269,11 @@ fn format_message_line(msg: &DisplayMessage, ts_format: &str, theme: &Theme) -> 
                     Style::default().fg(theme.nick_color(nick)),
                 ));
             }
-            spans.push(Span::styled(msg.text.clone(), body_style));
+            spans.extend(parse_irc_text(&msg.text, body_style));
         }
         _ => {
-            spans.push(Span::styled(format!("-- {}", msg.text), body_style));
+            spans.push(Span::styled("-- ", body_style));
+            spans.extend(parse_irc_text(&msg.text, body_style));
         }
     }
 

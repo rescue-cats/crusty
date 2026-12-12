@@ -9,6 +9,7 @@ pub mod commands;
 pub mod config;
 pub mod ctl;
 pub mod error;
+pub mod format;
 pub mod state;
 pub mod theme;
 pub mod ui;
