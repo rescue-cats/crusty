@@ -511,16 +511,30 @@ pub fn complete_input(
     Some((new_text, new_cursor))
 }
 
-/// Applies Tab completion to `state.input`, cycling through all matching candidates on
+/// Applies Tab completion to `state.input`, cycling forward through all matching candidates on
 /// repeated presses (`/` + Tab cycles all commands, `/t` + Tab cycles all `/t*` commands, etc.).
 pub fn complete_next(state: &mut AppState, registry: &CommandRegistry) -> bool {
+    complete_step(state, registry, true)
+}
+
+/// Cycles backward through an active Tab-completion list (`Shift+Tab`), or starts one.
+pub fn complete_prev(state: &mut AppState, registry: &CommandRegistry) -> bool {
+    complete_step(state, registry, false)
+}
+
+fn complete_step(state: &mut AppState, registry: &CommandRegistry, forward: bool) -> bool {
     // Continue an active completion cycle if the user pressed Tab again without editing.
     if let Some(mut comp) = state.input.tab_completion.take() {
         if state.input.text == comp.last_completed_text
             && state.input.cursor == comp.last_completed_cursor
             && !comp.candidates.is_empty()
         {
-            comp.index = (comp.index + 1) % comp.candidates.len();
+            let len = comp.candidates.len();
+            comp.index = if forward {
+                (comp.index + 1) % len
+            } else {
+                (comp.index + len - 1) % len
+            };
             let replacement = &comp.candidates[comp.index];
             let mut new_text = String::with_capacity(
                 comp.prefix_start + replacement.len() + comp.suffix_after.len(),
@@ -545,7 +559,8 @@ pub fn complete_next(state: &mut AppState, registry: &CommandRegistry) -> bool {
         return false;
     };
 
-    let replacement = &candidates[0];
+    let idx = if forward { 0 } else { candidates.len() - 1 };
+    let replacement = &candidates[idx];
     let mut new_text = String::with_capacity(word_start + replacement.len() + after.len());
     new_text.push_str(&state.input.text[..word_start]);
     new_text.push_str(replacement);
@@ -557,7 +572,7 @@ pub fn complete_next(state: &mut AppState, registry: &CommandRegistry) -> bool {
     state.input.tab_completion = Some(TabCompletionState {
         prefix_start: word_start,
         candidates,
-        index: 0,
+        index: idx,
         suffix_after: after,
         last_completed_text: new_text,
         last_completed_cursor: new_cursor,

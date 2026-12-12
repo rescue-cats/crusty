@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::action::{Action, Keymap};
 use crate::client::IpcClient;
-use crate::commands::{complete_next, CommandOutcome, CommandRegistry};
+use crate::commands::{complete_next, complete_prev, CommandOutcome, CommandRegistry};
 use crate::config::TuiConfig;
 use crate::error::TuiError;
 use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
@@ -158,10 +158,22 @@ pub async fn handle_action(
         Action::LoadOlderHistory => {
             load_older_history(client, state).await;
         }
-        Action::InsertChar(c) => state.input.insert_char(c),
-        Action::InsertNewline => state.input.insert_char('\n'),
-        Action::Backspace => state.input.backspace(),
-        Action::Delete => state.input.delete(),
+        Action::InsertChar(c) => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.insert_char(c);
+        }
+        Action::InsertNewline => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.insert_char('\n');
+        }
+        Action::Backspace => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.backspace();
+        }
+        Action::Delete => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.delete();
+        }
         Action::CursorLeft => state.input.move_left(),
         Action::CursorRight => state.input.move_right(),
         Action::CursorHome => state.input.move_home(),
@@ -185,9 +197,12 @@ pub async fn handle_action(
             FocusedPane::Chat => state.input.history_next(),
         },
         Action::TabComplete => {
-            if state.focused_pane == FocusedPane::Chat {
-                complete_next(state, registry);
-            }
+            state.focused_pane = FocusedPane::Chat;
+            complete_next(state, registry);
+        }
+        Action::TabCompletePrev => {
+            state.focused_pane = FocusedPane::Chat;
+            complete_prev(state, registry);
         }
         Action::SubmitInput => match state.focused_pane {
             FocusedPane::Nicklist => {

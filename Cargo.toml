@@ -33,6 +33,14 @@ unsafe_code = "forbid"
 all = { level = "deny", priority = -1 }
 
 [profile.release]
+# Parallel release builds for fast local & CI `--release` test/build cycles (still opt-level = 3).
+lto = false
+codegen-units = 16
+strip = "symbols"
+
+[profile.dist]
+# Maximum size/speed optimization for distribution artifacts.
+inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

@@ -30,8 +30,8 @@ jobs:
           context: .
           target: test
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=test
+          cache-to: type=gha,mode=max,scope=test
 
       - name: Verify minimal runtime image builds
         uses: docker/build-push-action@v6
@@ -39,7 +39,8 @@ jobs:
           context: .
           target: runtime
           push: false
-          cache-from: type=gha
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
 
   e2e:
     name: E2E (Dockerized Ergo IRCd)
@@ -63,7 +64,8 @@ jobs:
           target: e2e
           load: true
           tags: crusty-e2e:ci
-          cache-from: type=gha
+          cache-from: type=gha,scope=e2e
+          cache-to: type=gha,mode=max,scope=e2e
 
       - name: Run E2E tests against Ergo IRCd
         run: |
