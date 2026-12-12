@@ -522,6 +522,11 @@ impl<W: AsyncWrite + Unpin> IrcFrameWriter<W> {
         self.writer.flush().await?;
         Ok(())
     }
+
+    pub async fn shutdown(&mut self) -> Result<(), TransportError> {
+        self.writer.shutdown().await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

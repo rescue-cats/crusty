@@ -21,7 +21,7 @@ use crate::client::IpcClient;
 use crate::commands::{complete_input, CommandOutcome, CommandRegistry};
 use crate::config::TuiConfig;
 use crate::error::TuiError;
-use crate::state::{AppState, BufferId};
+use crate::state::{AppState, BufferId, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
 
@@ -106,11 +106,22 @@ pub async fn handle_action(
             state.prev_buffer();
             sync_active_buffer(client, state).await;
         }
+        Action::FocusLeft => {
+            state.focus_left();
+        }
+        Action::FocusRight => {
+            state.focus_right();
+        }
+        Action::FocusChat => {
+            state.focused_pane = FocusedPane::Chat;
+        }
         Action::ToggleBufferTree => {
             state.layout.show_buffer_tree = !state.layout.show_buffer_tree;
+            state.normalize_focus();
         }
         Action::ToggleNicklist => {
             state.layout.show_nicklist = !state.layout.show_nicklist;
+            state.normalize_focus();
         }
         Action::ScrollUp(n) => {
             let should_fetch = if let Some(buf) = state.current_buffer_mut() {
@@ -148,21 +159,50 @@ pub async fn handle_action(
         Action::CursorEnd => state.input.move_end(),
         Action::KillToEnd => state.input.kill_to_end(),
         Action::DeleteWordBack => state.input.delete_word_back(),
-        Action::HistoryPrev => state.input.history_prev(),
-        Action::HistoryNext => state.input.history_next(),
+        Action::HistoryPrev => match state.focused_pane {
+            FocusedPane::Nicklist => state.nicklist_up(),
+            FocusedPane::BufferTree => {
+                state.prev_buffer();
+                sync_active_buffer(client, state).await;
+            }
+            FocusedPane::Chat => state.input.history_prev(),
+        },
+        Action::HistoryNext => match state.focused_pane {
+            FocusedPane::Nicklist => state.nicklist_down(),
+            FocusedPane::BufferTree => {
+                state.next_buffer();
+                sync_active_buffer(client, state).await;
+            }
+            FocusedPane::Chat => state.input.history_next(),
+        },
         Action::TabComplete => {
-            if let Some((new_text, new_cursor)) =
-                complete_input(&state.input.text, state.input.cursor, state, registry)
-            {
-                state.input.text = new_text;
-                state.input.cursor = new_cursor;
+            if state.focused_pane == FocusedPane::Chat {
+                if let Some((new_text, new_cursor)) =
+                    complete_input(&state.input.text, state.input.cursor, state, registry)
+                {
+                    state.input.text = new_text;
+                    state.input.cursor = new_cursor;
+                }
             }
         }
-        Action::SubmitInput => {
-            if let Some(line) = state.input.take_submit() {
-                execute_input_line(&line, state, client, registry).await;
+        Action::SubmitInput => match state.focused_pane {
+            FocusedPane::Nicklist => {
+                if let Some((network, nick)) = state.selected_nick() {
+                    state.ensure_buffer(&network, &nick);
+                    state.select_buffer(BufferId::new(&network, &nick));
+                    state.focused_pane = FocusedPane::Chat;
+                    sync_active_buffer(client, state).await;
+                }
             }
-        }
+            FocusedPane::BufferTree => {
+                state.focused_pane = FocusedPane::Chat;
+            }
+            FocusedPane::Chat => {
+                if let Some(line) = state.input.take_submit() {
+                    execute_input_line(&line, state, client, registry).await;
+                }
+            }
+        },
         Action::RunCommand(cmd) => {
             execute_input_line(&cmd, state, client, registry).await;
         }

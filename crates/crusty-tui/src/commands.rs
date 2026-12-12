@@ -379,9 +379,14 @@ impl CommandRegistry {
                 let (network, reason) = if rest.is_empty() {
                     (require_network(state)?, None)
                 } else {
-                    match rest.split_once(char::is_whitespace) {
-                        Some((n, r)) => (n.to_string(), Some(r.trim().to_string())),
-                        None => (rest.to_string(), None),
+                    let (first, tail) = match rest.split_once(char::is_whitespace) {
+                        Some((n, r)) => (n, Some(r.trim().to_string())),
+                        None => (rest, None),
+                    };
+                    if state.networks.contains_key(first) {
+                        (first.to_string(), tail.filter(|r| !r.is_empty()))
+                    } else {
+                        (require_network(state)?, Some(rest.to_string()))
                     }
                 };
                 rpc(

@@ -9,6 +9,9 @@ use crate::config::KeybindingsConfig;
 pub enum Action {
     NextBuffer,
     PrevBuffer,
+    FocusLeft,
+    FocusRight,
+    FocusChat,
     ToggleBufferTree,
     ToggleNicklist,
     ScrollUp(usize),
@@ -174,6 +177,9 @@ impl Keymap {
             ("ctrl+u", Action::ToggleNicklist),
             ("alt+down", Action::NextBuffer),
             ("alt+up", Action::PrevBuffer),
+            ("alt+left", Action::FocusLeft),
+            ("alt+right", Action::FocusRight),
+            ("esc", Action::FocusChat),
             ("ctrl+n", Action::NextBuffer),
             ("ctrl+p", Action::PrevBuffer),
             ("pageup", Action::ScrollUp(10)),
@@ -210,6 +216,8 @@ impl Keymap {
         let overrides = [
             ("alt+j", Action::NextBuffer),
             ("alt+k", Action::PrevBuffer),
+            ("alt+h", Action::FocusLeft),
+            ("alt+l", Action::FocusRight),
             ("ctrl+d", Action::ScrollDown(10)),
             ("ctrl+f", Action::ScrollDown(20)),
             ("ctrl+y", Action::ScrollUp(10)),
@@ -260,6 +268,9 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
     match trimmed.to_ascii_lowercase().as_str() {
         "next_buffer" => Some(Action::NextBuffer),
         "prev_buffer" => Some(Action::PrevBuffer),
+        "focus_left" => Some(Action::FocusLeft),
+        "focus_right" => Some(Action::FocusRight),
+        "focus_chat" => Some(Action::FocusChat),
         "toggle_buffer_tree" => Some(Action::ToggleBufferTree),
         "toggle_nicklist" => Some(Action::ToggleNicklist),
         "scroll_up" => Some(Action::ScrollUp(10)),

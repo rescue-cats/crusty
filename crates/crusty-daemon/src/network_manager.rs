@@ -291,12 +291,16 @@ impl NetworkManager {
         name: &str,
         reason: Option<String>,
     ) -> Result<(), DaemonError> {
-        let (ctrl_tx, task) = {
+        let (ctrl_tx, task, snapshot) = {
             let mut guard = self.networks.write().await;
             let entry = guard
                 .get_mut(name)
                 .ok_or_else(|| DaemonError::NetworkNotFound(name.to_string()))?;
-            (entry.ctrl_tx.take(), entry.task.take())
+            (
+                entry.ctrl_tx.take(),
+                entry.task.take(),
+                Arc::clone(&entry.snapshot),
+            )
         };
 
         if let Some(tx) = ctrl_tx {
@@ -309,8 +313,28 @@ impl NetworkManager {
                 .await;
             let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
         }
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        if let Some(mut handle) = task {
+            if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                update_phase(
+                    name,
+                    ConnectionPhase::Disconnected,
+                    &snapshot,
+                    &self.event_bus,
+                )
+                .await;
+            }
+        } else {
+            update_phase(
+                name,
+                ConnectionPhase::Disconnected,
+                &snapshot,
+                &self.event_bus,
+            )
+            .await;
         }
         Ok(())
     }
@@ -641,10 +665,24 @@ async fn run_network_supervisor(
                             disconnect_done = done;
                             let quit = reason.or_else(|| default_quit.clone());
                             let _ = sess_cmd_tx.send(SessionCommand::Quit(quit)).await;
+                            if tokio::time::timeout(Duration::from_secs(2), &mut session_task)
+                                .await
+                                .is_err()
+                            {
+                                session_task.abort();
+                            }
+                            break Ok(());
                         }
                         None => {
                             explicit_disconnect = true;
                             let _ = sess_cmd_tx.send(SessionCommand::Quit(default_quit.clone())).await;
+                            if tokio::time::timeout(Duration::from_secs(2), &mut session_task)
+                                .await
+                                .is_err()
+                            {
+                                session_task.abort();
+                            }
+                            break Ok(());
                         }
                     }
                 }

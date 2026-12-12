@@ -50,6 +50,15 @@ pub enum BufferKind {
     Query,
 }
 
+/// Which UI pane currently has keyboard focus (`Alt+Left` / `Alt+Right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedPane {
+    BufferTree,
+    #[default]
+    Chat,
+    Nicklist,
+}
+
 /// Single rendered line/message inside a buffer's scrollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMessage {
@@ -76,6 +85,7 @@ pub struct BufferState {
     pub has_highlight: bool,
     pub last_read_index: Option<usize>,
     pub scroll_offset: usize,
+    pub selected_nick_index: usize,
     pub history_exhausted: bool,
     pub loading_history: bool,
     /// Recently active nicks in this buffer (newest first) for tab completion.
@@ -97,6 +107,7 @@ impl BufferState {
             has_highlight: false,
             last_read_index: None,
             scroll_offset: 0,
+            selected_nick_index: 0,
             history_exhausted: false,
             loading_history: false,
             recent_nicks: VecDeque::new(),
@@ -161,6 +172,15 @@ impl BufferState {
                     .cmp(&b.nick.to_ascii_lowercase())
             })
         });
+        self.clamp_selected_nick();
+    }
+
+    pub fn clamp_selected_nick(&mut self) {
+        if self.members.is_empty() {
+            self.selected_nick_index = 0;
+        } else if self.selected_nick_index >= self.members.len() {
+            self.selected_nick_index = self.members.len() - 1;
+        }
     }
 
     pub fn mark_read(&mut self) {
@@ -353,6 +373,7 @@ pub struct AppState {
     pub networks: BTreeMap<String, NetworkView>,
     pub buffers: BTreeMap<BufferId, BufferState>,
     pub active_buffer: Option<BufferId>,
+    pub focused_pane: FocusedPane,
     pub input: InputState,
     pub status_notice: Option<String>,
     pub last_seq: u64,
@@ -368,6 +389,7 @@ impl AppState {
             networks: BTreeMap::new(),
             buffers: BTreeMap::new(),
             active_buffer: None,
+            focused_pane: FocusedPane::Chat,
             input: InputState::default(),
             status_notice: None,
             last_seq: 0,
@@ -465,6 +487,30 @@ impl AppState {
                 view.phase = phase;
                 if !nick.is_empty() {
                     view.nick = nick;
+                }
+                if phase == ConnectionPhaseDto::Disconnected {
+                    for (id, buf) in &mut self.buffers {
+                        if id.network == network {
+                            buf.members.clear();
+                            buf.selected_nick_index = 0;
+                        }
+                    }
+                    let server_id = BufferId::server(&network);
+                    let is_active = self.active_buffer.as_ref() == Some(&server_id);
+                    if let Some(buf) = self.buffers.get_mut(&server_id) {
+                        buf.push_message(
+                            DisplayMessage {
+                                id: None,
+                                ts_ms,
+                                sender: None,
+                                kind: "system".into(),
+                                text: format!("Disconnected from {network}"),
+                                is_highlight: false,
+                                is_echo: true,
+                            },
+                            is_active,
+                        );
+                    }
                 }
             }
             IpcEvent::ChannelJoined {
@@ -785,6 +831,96 @@ impl AppState {
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.mark_read();
         }
+        self.normalize_focus();
+    }
+
+    /// Returns the ordered list of currently navigable panes (`BufferTree`, `Chat`, `Nicklist`).
+    #[must_use]
+    pub fn visible_panes(&self) -> Vec<FocusedPane> {
+        let mut panes = Vec::with_capacity(3);
+        if self.layout.show_buffer_tree {
+            panes.push(FocusedPane::BufferTree);
+        }
+        panes.push(FocusedPane::Chat);
+        if self.layout.show_nicklist
+            && self
+                .current_buffer()
+                .is_some_and(|b| b.kind == BufferKind::Channel)
+        {
+            panes.push(FocusedPane::Nicklist);
+        }
+        panes
+    }
+
+    /// Moves focus one pane to the left (`Alt+Left`).
+    pub fn focus_left(&mut self) {
+        let panes = self.visible_panes();
+        let idx = panes
+            .iter()
+            .position(|&p| p == self.focused_pane)
+            .unwrap_or_else(|| {
+                panes
+                    .iter()
+                    .position(|&p| p == FocusedPane::Chat)
+                    .unwrap_or(0)
+            });
+        if idx > 0 {
+            self.focused_pane = panes[idx - 1];
+        }
+    }
+
+    /// Moves focus one pane to the right (`Alt+Right`).
+    pub fn focus_right(&mut self) {
+        let panes = self.visible_panes();
+        let idx = panes
+            .iter()
+            .position(|&p| p == self.focused_pane)
+            .unwrap_or_else(|| {
+                panes
+                    .iter()
+                    .position(|&p| p == FocusedPane::Chat)
+                    .unwrap_or(0)
+            });
+        if idx + 1 < panes.len() {
+            self.focused_pane = panes[idx + 1];
+            if self.focused_pane == FocusedPane::Nicklist {
+                if let Some(buf) = self.current_buffer_mut() {
+                    buf.clamp_selected_nick();
+                }
+            }
+        }
+    }
+
+    /// Ensures `focused_pane` refers to a currently visible pane (falls back to `Chat`).
+    pub fn normalize_focus(&mut self) {
+        if !self.visible_panes().contains(&self.focused_pane) {
+            self.focused_pane = FocusedPane::Chat;
+        }
+    }
+
+    /// Moves nicklist selection up by one row in the active channel buffer.
+    pub fn nicklist_up(&mut self) {
+        if let Some(buf) = self.current_buffer_mut() {
+            buf.clamp_selected_nick();
+            buf.selected_nick_index = buf.selected_nick_index.saturating_sub(1);
+        }
+    }
+
+    /// Moves nicklist selection down by one row in the active channel buffer.
+    pub fn nicklist_down(&mut self) {
+        if let Some(buf) = self.current_buffer_mut() {
+            if !buf.members.is_empty() && buf.selected_nick_index + 1 < buf.members.len() {
+                buf.selected_nick_index += 1;
+            }
+        }
+    }
+
+    /// Returns `(network, nick)` for the currently highlighted member in the active channel.
+    #[must_use]
+    pub fn selected_nick(&self) -> Option<(String, String)> {
+        let buf = self.current_buffer()?;
+        let member = buf.members.get(buf.selected_nick_index)?;
+        Some((buf.id.network.clone(), member.nick.clone()))
     }
 
     pub fn push_local_system_message(&mut self, text: impl Into<String>) {

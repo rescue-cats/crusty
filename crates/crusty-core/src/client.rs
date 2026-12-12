@@ -128,8 +128,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                             self.queue.push(message, priority);
                         }
                         Some(SessionCommand::Quit(reason)) => {
-                            let quit_msg = Message::new("QUIT", reason.into_iter().collect());
-                            self.writer.write_message(&quit_msg).await?;
+                            let quit_reason = reason.unwrap_or_else(|| "Leaving".into());
+                            let quit_msg = Message::new("QUIT", vec![quit_reason]);
+                            let _ = self.writer.write_message(&quit_msg).await;
+                            let _ = self.writer.shutdown().await;
                             let _ = event_tx.send(self.state.set_disconnected(false)).await;
                             return Ok(());
                         }
