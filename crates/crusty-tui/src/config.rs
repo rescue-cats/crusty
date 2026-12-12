@@ -90,11 +90,9 @@ impl TokenSource {
                 .map(|v| v.trim_end_matches(['\r', '\n']).to_string())
                 .map_err(|_| TuiError::Secret(format!("environment variable '{env}' is not set"))),
             Self::File { file } => {
-                let raw = tokio::fs::read_to_string(file).await.map_err(|e| {
-                    TuiError::Secret(format!(
-                        "failed to read token file '{}': {e}",
-                        file.display()
-                    ))
+                let expanded = XdgTuiPaths::from_env().expand_path(&file.to_string_lossy());
+                let raw = tokio::fs::read_to_string(&expanded).await.map_err(|e| {
+                    TuiError::Secret(format!("failed to read token file '{expanded}': {e}"))
                 })?;
                 Ok(raw.trim_end_matches(['\r', '\n']).to_string())
             }

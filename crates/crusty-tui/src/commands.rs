@@ -64,6 +64,24 @@ impl CommandRegistry {
             ("query", "/query <nick>", "Open a direct message buffer"),
             ("me", "/me <action>", "Send a CTCP ACTION message"),
             ("notice", "/notice <target> <text>", "Send a NOTICE message"),
+            (
+                "nickserv",
+                "/nickserv <args>",
+                "Send a command to NickServ (alias: /ns)",
+            ),
+            ("ns", "/ns <args>", "Alias for /nickserv"),
+            (
+                "chanserv",
+                "/chanserv <args>",
+                "Send a command to ChanServ (alias: /cs)",
+            ),
+            ("cs", "/cs <args>", "Alias for /chanserv"),
+            (
+                "memoserv",
+                "/memoserv <args>",
+                "Send a command to MemoServ (alias: /ms)",
+            ),
+            ("ms", "/ms <args>", "Alias for /memoserv"),
             ("nick", "/nick <new_nick>", "Change your nickname"),
             (
                 "names",
@@ -273,6 +291,48 @@ impl CommandRegistry {
                         network,
                         target: target.to_string(),
                         text: text.trim().to_string(),
+                    },
+                )
+            }
+            "nickserv" | "ns" => {
+                let network = require_network(state)?;
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /nickserv <command>".into()));
+                }
+                rpc(
+                    methods::MESSAGE_SEND,
+                    MessageSendParams {
+                        network,
+                        target: "NickServ".into(),
+                        text: rest.to_string(),
+                    },
+                )
+            }
+            "chanserv" | "cs" => {
+                let network = require_network(state)?;
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /chanserv <command>".into()));
+                }
+                rpc(
+                    methods::MESSAGE_SEND,
+                    MessageSendParams {
+                        network,
+                        target: "ChanServ".into(),
+                        text: rest.to_string(),
+                    },
+                )
+            }
+            "memoserv" | "ms" => {
+                let network = require_network(state)?;
+                if rest.is_empty() {
+                    return Err(TuiError::Command("usage: /memoserv <command>".into()));
+                }
+                rpc(
+                    methods::MESSAGE_SEND,
+                    MessageSendParams {
+                        network,
+                        target: "MemoServ".into(),
+                        text: rest.to_string(),
                     },
                 )
             }
@@ -761,6 +821,31 @@ mod tests {
         assert!(reg.parse_input("/history 0", &state).is_err());
         assert!(reg.parse_input("/history nope", &state).is_err());
 
+        // Service aliases: /nickserv (/ns), /chanserv (/cs), /memoserv (/ms)
+        for (cmd, expected_target, expected_text) in [
+            ("/nickserv INFO catz", "NickServ", "INFO catz"),
+            ("/ns IDENTIFY secret", "NickServ", "IDENTIFY secret"),
+            ("/chanserv OP #rust", "ChanServ", "OP #rust"),
+            ("/cs INFO #rust", "ChanServ", "INFO #rust"),
+            ("/memoserv LIST", "MemoServ", "LIST"),
+            ("/ms READ 1", "MemoServ", "READ 1"),
+        ] {
+            let out = reg.parse_input(cmd, &state).unwrap();
+            assert!(
+                matches!(
+                    out,
+                    CommandOutcome::Rpc { ref method, ref params }
+                        if method == methods::MESSAGE_SEND
+                            && params["target"] == expected_target
+                            && params["text"] == expected_text
+                ),
+                "unexpected outcome for {cmd}: {out:?}"
+            );
+        }
+        assert!(reg.parse_input("/nickserv", &state).is_err());
+        assert!(reg.parse_input("/cs", &state).is_err());
+        assert!(reg.parse_input("/ms", &state).is_err());
+
         // Tab complete slash command
         let (txt, _) = complete_input("/jo", 3, &state, &reg).unwrap();
         assert_eq!(txt, "/join ");
@@ -782,7 +867,7 @@ mod tests {
         let second_cmd = state.input.text.clone();
         assert_ne!(first_cmd, second_cmd);
 
-        // Cycling Tab completion: `/n` + Tab cycles `/names `, `/nick `, `/notice `, `/names `
+        // Cycling Tab completion: `/n` + Tab cycles all `/n*` commands
         state.input.text = "/n".into();
         state.input.cursor = 2;
         state.input.tab_completion = None;
@@ -791,7 +876,11 @@ mod tests {
         assert!(complete_next(&mut state, &reg));
         assert_eq!(state.input.text, "/nick ");
         assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/nickserv ");
+        assert!(complete_next(&mut state, &reg));
         assert_eq!(state.input.text, "/notice ");
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/ns ");
         assert!(complete_next(&mut state, &reg));
         assert_eq!(state.input.text, "/names ");
     }

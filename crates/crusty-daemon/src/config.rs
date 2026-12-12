@@ -138,23 +138,24 @@ impl SecretSource {
                     DaemonError::Secret(format!("environment variable '{env}' is not set"))
                 }),
             Self::File { file } => {
+                let path = XdgPaths::from_env().expand_path(&file.to_string_lossy());
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(file) {
+                    if let Ok(meta) = std::fs::metadata(&path) {
                         let mode = meta.permissions().mode() & 0o077;
                         if mode != 0 {
                             tracing::warn!(
-                                path = %file.display(),
+                                path = %path.display(),
                                 "secret file has group/other permissions; recommend chmod 0600"
                             );
                         }
                     }
                 }
-                let raw = tokio::fs::read_to_string(file).await.map_err(|e| {
+                let raw = tokio::fs::read_to_string(&path).await.map_err(|e| {
                     DaemonError::Secret(format!(
                         "failed to read secret file '{}': {e}",
-                        file.display()
+                        path.display()
                     ))
                 })?;
                 Ok(raw.trim_end_matches(['\r', '\n']).to_string())
@@ -383,6 +384,8 @@ pub struct NetworkConfig {
     pub sasl_mechanism: Option<String>,
     pub sasl_username: Option<String>,
     pub sasl_password: Option<SecretSource>,
+    pub nickserv_nick: Option<String>,
+    pub nickserv_password: Option<SecretSource>,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
     #[serde(default)]

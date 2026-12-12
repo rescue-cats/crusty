@@ -75,6 +75,8 @@ realname = "Crusty IRC"
 sasl_mechanism = "PLAIN"      # "PLAIN" | "EXTERNAL" | "SCRAM-SHA-256"
 sasl_username = "crusty_user"
 sasl_password = { env = "LIBERA_SASL_PASSWORD" }
+# nickserv_nick = "NickServ"
+# nickserv_password = { env = "LIBERA_NICKSERV_PASSWORD" }
 auto_connect = true
 channels = ["#rust", "#linux"]
 # socks5_proxy = "127.0.0.1:9050"
