@@ -189,7 +189,13 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
 
     // Message viewport
     let inner_height = msg_area.height.saturating_sub(2) as usize;
-    let lines = build_message_lines(buf, &state.layout.timestamp_format, theme, msg_area.width);
+    let lines = build_message_lines(
+        buf,
+        &state.layout.timestamp_format,
+        state.utc_offset,
+        theme,
+        msg_area.width,
+    );
     let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(inner_height);
     let offset_from_bottom = buf.scroll_offset.min(max_scroll);
@@ -209,6 +215,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
 fn build_message_lines(
     buf: &BufferState,
     ts_format: &str,
+    utc_offset: time::UtcOffset,
     theme: &Theme,
     width: u16,
 ) -> Vec<Line<'static>> {
@@ -227,13 +234,18 @@ fn build_message_lines(
                     .add_modifier(Modifier::BOLD),
             )));
         }
-        lines.push(format_message_line(msg, ts_format, theme));
+        lines.push(format_message_line(msg, ts_format, utc_offset, theme));
     }
     lines
 }
 
-fn format_message_line(msg: &DisplayMessage, ts_format: &str, theme: &Theme) -> Line<'static> {
-    let ts = format_ts_ms(msg.ts_ms, ts_format);
+fn format_message_line(
+    msg: &DisplayMessage,
+    ts_format: &str,
+    utc_offset: time::UtcOffset,
+    theme: &Theme,
+) -> Line<'static> {
+    let ts = format_ts_ms(msg.ts_ms, ts_format, utc_offset);
     let mut spans = vec![Span::styled(
         format!("{ts} "),
         Style::default().fg(theme.timestamp),
@@ -416,7 +428,7 @@ fn phase_label(phase: ConnectionPhaseDto) -> &'static str {
     }
 }
 
-fn format_ts_ms(ts_ms: i64, fmt: &str) -> String {
+fn format_ts_ms(ts_ms: i64, fmt: &str, utc_offset: time::UtcOffset) -> String {
     if ts_ms <= 0 {
         return "--:--".into();
     }
@@ -424,12 +436,29 @@ fn format_ts_ms(ts_ms: i64, fmt: &str) -> String {
     else {
         return "--:--".into();
     };
-    let h = dt.hour();
-    let m = dt.minute();
-    let s = dt.second();
+    let local = dt.to_offset(utc_offset);
+    let h = local.hour();
+    let m = local.minute();
+    let s = local.second();
     if fmt.contains("%S") {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{h:02}:{m:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_timestamps_with_utc_offset() {
+        // 2026-12-11T20:00:00Z
+        let ts_ms = 1_797_019_200_000;
+        let utc = time::UtcOffset::UTC;
+        let brt = time::UtcOffset::from_hms(-3, 0, 0).unwrap();
+        assert_eq!(format_ts_ms(ts_ms, "%H:%M", utc), "20:00");
+        assert_eq!(format_ts_ms(ts_ms, "%H:%M", brt), "17:00");
+        assert_eq!(format_ts_ms(ts_ms, "%H:%M:%S", brt), "17:00:00");
     }
 }

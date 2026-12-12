@@ -450,6 +450,18 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
     assert!(!state.buffers.contains_key(&BufferId::new("libera", "bob")));
     assert_eq!(state.active_buffer, Some(BufferId::server("libera")));
 
+    // Typing `/` + Tab while focused on BufferTree auto-focuses Chat and cycles commands
+    state.input.text.clear();
+    state.input.cursor = 0;
+    handle_action(Action::InsertChar('/'), &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::Chat);
+    handle_action(Action::TabComplete, &mut state, &client, &registry).await;
+    assert_eq!(state.input.text, "/away ");
+    handle_action(Action::TabComplete, &mut state, &client, &registry).await;
+    assert_eq!(state.input.text, "/ban ");
+    handle_action(Action::TabCompletePrev, &mut state, &client, &registry).await;
+    assert_eq!(state.input.text, "/away ");
+
     drop(client);
     server_task.await.unwrap();
 }

@@ -41,8 +41,15 @@ enum TopCommand {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Capture OS local timezone offset before spawning multi-threaded Tokio workers
+    // (required on Unix for `time::UtcOffset::current_local_offset`).
+    let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let rt = tokio::runtime::Runtime::new().expect("failed to initialize Tokio runtime");
+    rt.block_on(async_main(local_offset));
+}
+
+async fn async_main(local_offset: time::UtcOffset) {
     let cli = Cli::parse();
     let xdg = XdgTuiPaths::from_env();
     let config_path = cli.config.unwrap_or_else(|| xdg.default_config_path());
@@ -104,7 +111,9 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = crusty_tui::app::run_interactive(client, event_rx, cfg).await {
+            if let Err(e) =
+                crusty_tui::app::run_interactive(client, event_rx, cfg, local_offset).await
+            {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -125,7 +134,9 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) = crusty_tui::app::run_interactive(client, event_rx, cfg).await {
+            if let Err(e) =
+                crusty_tui::app::run_interactive(client, event_rx, cfg, local_offset).await
+            {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

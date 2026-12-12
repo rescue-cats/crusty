@@ -32,6 +32,7 @@ pub enum Action {
     HistoryPrev,
     HistoryNext,
     TabComplete,
+    TabCompletePrev,
     SubmitInput,
 
     MarkRead,
@@ -200,6 +201,7 @@ impl Keymap {
             ("backspace", Action::Backspace),
             ("delete", Action::Delete),
             ("tab", Action::TabComplete),
+            ("backtab", Action::TabCompletePrev),
             ("enter", Action::SubmitInput),
             ("alt+enter", Action::InsertNewline),
             ("ctrl+l", Action::MarkRead),
@@ -286,6 +288,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "detach" => Some(Action::Detach),
         "quit" => Some(Action::Quit),
         "tab_complete" => Some(Action::TabComplete),
+        "tab_complete_prev" => Some(Action::TabCompletePrev),
         "submit" => Some(Action::SubmitInput),
         _ => None,
     }
