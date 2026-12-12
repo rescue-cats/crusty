@@ -426,6 +426,30 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
     assert_eq!(state.active_buffer, Some(BufferId::new("libera", "bob")));
     assert_eq!(state.focused_pane, FocusedPane::Chat);
 
+    // ChannelMode with user prefix (+o nick) must not overwrite status bar channel flags
+    state.apply_event(EventEnvelope {
+        seq: 10,
+        ts: "2026-12-11T21:00:00Z".into(),
+        event: IpcEvent::ChannelMode {
+            network: "libera".into(),
+            channel: "#rust".into(),
+            modes: vec!["+o".into(), "bob".into()],
+        },
+    });
+    assert_eq!(
+        state.buffers[&BufferId::new("libera", "#rust")].modes,
+        "+nt"
+    );
+
+    // Ctrl+X + Ctrl+Y in BufferTree closes the active DM locally (no RPC needed)
+    handle_action(Action::FocusLeft, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::BufferTree);
+    handle_action(Action::CloseBufferStart, &mut state, &client, &registry).await;
+    assert_eq!(state.pending_close, Some(BufferId::new("libera", "bob")));
+    handle_action(Action::CloseBufferConfirm, &mut state, &client, &registry).await;
+    assert!(!state.buffers.contains_key(&BufferId::new("libera", "bob")));
+    assert_eq!(state.active_buffer, Some(BufferId::server("libera")));
+
     drop(client);
     server_task.await.unwrap();
 }

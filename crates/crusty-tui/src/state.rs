@@ -225,7 +225,18 @@ pub struct NetworkView {
     pub collapsed: bool,
 }
 
-/// Editable input bar state with history navigation.
+/// Active Tab-completion cycle state so repeated `Tab` presses cycle through all matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabCompletionState {
+    pub prefix_start: usize,
+    pub candidates: Vec<String>,
+    pub index: usize,
+    pub suffix_after: String,
+    pub last_completed_text: String,
+    pub last_completed_cursor: usize,
+}
+
+/// Editable input bar state with history navigation and Tab-completion cycling.
 #[derive(Debug, Clone, Default)]
 pub struct InputState {
     pub text: String,
@@ -234,6 +245,7 @@ pub struct InputState {
     pub history: Vec<String>,
     pub history_pos: Option<usize>,
     pub draft_before_history: String,
+    pub tab_completion: Option<TabCompletionState>,
 }
 
 impl InputState {
@@ -241,6 +253,7 @@ impl InputState {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn backspace(&mut self) {
@@ -251,6 +264,7 @@ impl InputState {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn delete(&mut self) {
@@ -260,30 +274,36 @@ impl InputState {
         let next = self.next_char_boundary(self.cursor);
         self.text.drain(self.cursor..next);
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn move_left(&mut self) {
         if self.cursor > 0 {
             self.cursor = self.prev_char_boundary(self.cursor);
         }
+        self.tab_completion = None;
     }
 
     pub fn move_right(&mut self) {
         if self.cursor < self.text.len() {
             self.cursor = self.next_char_boundary(self.cursor);
         }
+        self.tab_completion = None;
     }
 
     pub fn move_home(&mut self) {
         self.cursor = 0;
+        self.tab_completion = None;
     }
 
     pub fn move_end(&mut self) {
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     pub fn kill_to_end(&mut self) {
         self.text.truncate(self.cursor);
+        self.tab_completion = None;
     }
 
     pub fn delete_word_back(&mut self) {
@@ -298,6 +318,7 @@ impl InputState {
             .unwrap_or(0);
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;
+        self.tab_completion = None;
     }
 
     pub fn take_submit(&mut self) -> Option<String> {
@@ -305,6 +326,7 @@ impl InputState {
         self.text.clear();
         self.cursor = 0;
         self.history_pos = None;
+        self.tab_completion = None;
         if line.is_empty() {
             return None;
         }
@@ -332,6 +354,7 @@ impl InputState {
         self.history_pos = Some(next_pos);
         self.text = self.history[next_pos].clone();
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     pub fn history_next(&mut self) {
@@ -347,6 +370,7 @@ impl InputState {
             self.text = self.history[next_pos].clone();
         }
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
@@ -374,6 +398,7 @@ pub struct AppState {
     pub buffers: BTreeMap<BufferId, BufferState>,
     pub active_buffer: Option<BufferId>,
     pub focused_pane: FocusedPane,
+    pub pending_close: Option<BufferId>,
     pub input: InputState,
     pub status_notice: Option<String>,
     pub last_seq: u64,
@@ -390,6 +415,7 @@ impl AppState {
             buffers: BTreeMap::new(),
             active_buffer: None,
             focused_pane: FocusedPane::Chat,
+            pending_close: None,
             input: InputState::default(),
             status_notice: None,
             last_seq: 0,
@@ -644,8 +670,24 @@ impl AppState {
                 channel,
                 modes,
             } => {
+                let id = BufferId::new(&network, &channel);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
                 let buf = self.ensure_buffer(&network, &channel);
-                buf.modes = modes.join(" ");
+                apply_channel_mode_flags(&mut buf.modes, &modes);
+                if !modes.is_empty() {
+                    buf.push_message(
+                        DisplayMessage {
+                            id: None,
+                            ts_ms,
+                            sender: None,
+                            kind: "system".into(),
+                            text: format!("Mode {channel}: {}", modes.join(" ")),
+                            is_highlight: false,
+                            is_echo: false,
+                        },
+                        is_active,
+                    );
+                }
             }
             IpcEvent::ChannelNamesUpdated {
                 network,
@@ -944,6 +986,44 @@ impl AppState {
     #[must_use]
     pub fn total_unread(&self) -> usize {
         self.buffers.values().map(|b| b.unread_count).sum()
+    }
+}
+
+fn apply_channel_mode_flags(current: &mut String, modes: &[String]) {
+    let Some(spec) = modes.first() else {
+        return;
+    };
+    let mut flags: std::collections::BTreeSet<char> = current
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    let mut adding = true;
+    for ch in spec.chars() {
+        match ch {
+            '+' => adding = true,
+            '-' => adding = false,
+            // Ignore member-prefix modes (q/a/o/h/v) and list/parameter modes (b/e/I/k/l)
+            // so nicks and masks never pollute the status bar channel mode flags.
+            'q' | 'a' | 'o' | 'h' | 'v' | 'b' | 'e' | 'I' | 'k' | 'l' => {}
+            m if m.is_ascii_alphabetic() => {
+                if adding {
+                    flags.insert(m);
+                } else {
+                    flags.remove(&m);
+                }
+            }
+            _ => {}
+        }
+    }
+    if flags.is_empty() {
+        current.clear();
+    } else {
+        let mut s = String::with_capacity(flags.len() + 1);
+        s.push('+');
+        for f in flags {
+            s.push(f);
+        }
+        *current = s;
     }
 }
 

@@ -7,8 +7,8 @@ use crossterm::terminal::{
 };
 use crusty_ipc::{
     methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
-    EventEnvelope, HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams,
-    HistorySearchResult, NetworkListResult,
+    ChannelPartParams, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
+    HistoryMarkReadParams, HistorySearchResult, NetworkListResult,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -18,10 +18,10 @@ use tokio::sync::mpsc;
 
 use crate::action::{Action, Keymap};
 use crate::client::IpcClient;
-use crate::commands::{complete_input, CommandOutcome, CommandRegistry};
+use crate::commands::{complete_next, CommandOutcome, CommandRegistry};
 use crate::config::TuiConfig;
 use crate::error::TuiError;
-use crate::state::{AppState, BufferId, FocusedPane};
+use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
 
@@ -97,6 +97,15 @@ pub async fn handle_action(
     client: &IpcClient,
     registry: &CommandRegistry,
 ) {
+    // Any action other than CloseBufferConfirm cancels a pending Ctrl+X close confirmation.
+    if !matches!(
+        action,
+        Action::CloseBufferConfirm | Action::CloseBufferStart
+    ) && state.pending_close.take().is_some()
+    {
+        state.status_notice = None;
+    }
+
     match action {
         Action::NextBuffer => {
             state.next_buffer();
@@ -177,12 +186,7 @@ pub async fn handle_action(
         },
         Action::TabComplete => {
             if state.focused_pane == FocusedPane::Chat {
-                if let Some((new_text, new_cursor)) =
-                    complete_input(&state.input.text, state.input.cursor, state, registry)
-                {
-                    state.input.text = new_text;
-                    state.input.cursor = new_cursor;
-                }
+                complete_next(state, registry);
             }
         }
         Action::SubmitInput => match state.focused_pane {
@@ -208,6 +212,66 @@ pub async fn handle_action(
         }
         Action::MarkRead => {
             mark_active_read(client, state).await;
+        }
+        Action::CloseBufferStart => {
+            if state.focused_pane != FocusedPane::BufferTree {
+                return;
+            }
+            let Some(buf) = state.current_buffer() else {
+                return;
+            };
+            match buf.kind {
+                BufferKind::Server => {
+                    state.pending_close = None;
+                    state.status_notice = Some("Cannot close server buffer".into());
+                }
+                BufferKind::Channel | BufferKind::Query => {
+                    let id = buf.id.clone();
+                    let label = buf.display_name.clone();
+                    state.pending_close = Some(id);
+                    state.status_notice = Some(format!(
+                        "Close {label}? Press Ctrl+Y to confirm (any other key to cancel)"
+                    ));
+                }
+            }
+        }
+        Action::CloseBufferConfirm => {
+            let Some(id) = state.pending_close.take() else {
+                return;
+            };
+            state.status_notice = None;
+            let Some((kind, display_name)) = state
+                .buffers
+                .get(&id)
+                .map(|b| (b.kind, b.display_name.clone()))
+            else {
+                return;
+            };
+            match kind {
+                BufferKind::Channel => {
+                    let params = serde_json::to_value(ChannelPartParams {
+                        network: id.network.clone(),
+                        channel: display_name,
+                        reason: None,
+                    })
+                    .unwrap();
+                    if let Err(e) = client.call_raw(methods::CHANNEL_PART, params).await {
+                        // If already disconnected, still remove the stale channel buffer locally.
+                        state.buffers.remove(&id);
+                        if state.active_buffer.as_ref() == Some(&id) {
+                            state.select_buffer(BufferId::server(&id.network));
+                        }
+                        state.status_notice = Some(format!("Closed locally ({e})"));
+                    }
+                }
+                BufferKind::Query => {
+                    state.buffers.remove(&id);
+                    if state.active_buffer.as_ref() == Some(&id) {
+                        state.select_buffer(BufferId::server(&id.network));
+                    }
+                }
+                BufferKind::Server => {}
+            }
         }
         Action::Detach => {
             state.should_detach = true;

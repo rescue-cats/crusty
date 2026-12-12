@@ -35,6 +35,8 @@ pub enum Action {
     SubmitInput,
 
     MarkRead,
+    CloseBufferStart,
+    CloseBufferConfirm,
     Detach,
     Quit,
     RunCommand(String),
@@ -201,6 +203,8 @@ impl Keymap {
             ("enter", Action::SubmitInput),
             ("alt+enter", Action::InsertNewline),
             ("ctrl+l", Action::MarkRead),
+            ("ctrl+x", Action::CloseBufferStart),
+            ("ctrl+y", Action::CloseBufferConfirm),
         ];
         for (spec, act) in pairs {
             if let Some(combo) = KeyCombo::parse(spec) {
@@ -220,7 +224,6 @@ impl Keymap {
             ("alt+l", Action::FocusRight),
             ("ctrl+d", Action::ScrollDown(10)),
             ("ctrl+f", Action::ScrollDown(20)),
-            ("ctrl+y", Action::ScrollUp(10)),
         ];
         for (spec, act) in overrides {
             if let Some(combo) = KeyCombo::parse(spec) {
@@ -278,6 +281,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "scroll_to_bottom" => Some(Action::ScrollToBottom),
         "load_older_history" => Some(Action::LoadOlderHistory),
         "mark_read" => Some(Action::MarkRead),
+        "close_buffer_start" => Some(Action::CloseBufferStart),
+        "close_buffer_confirm" => Some(Action::CloseBufferConfirm),
         "detach" => Some(Action::Detach),
         "quit" => Some(Action::Quit),
         "tab_complete" => Some(Action::TabComplete),

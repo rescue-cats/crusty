@@ -9,7 +9,7 @@ use crusty_ipc::{
 use serde_json::Value;
 
 use crate::error::TuiError;
-use crate::state::AppState;
+use crate::state::{AppState, TabCompletionState};
 
 /// Result of parsing a user input line (either a chat message or a `/command`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,15 +417,17 @@ impl CommandRegistry {
     }
 }
 
-/// Tab-completes slash commands, joined `#channel` names, or recency-weighted nicks
-/// at the current cursor position in `input`.
+/// Computes all Tab-completion replacement candidates at `cursor` in `text`.
+///
+/// Returns `(word_start, candidates, suffix_after)`.
 #[must_use]
-pub fn complete_input(
+fn completion_candidates(
     text: &str,
     cursor: usize,
     state: &AppState,
     registry: &CommandRegistry,
-) -> Option<(String, usize)> {
+) -> Option<(usize, Vec<String>, String)> {
+    let cursor = cursor.min(text.len());
     let before = &text[..cursor];
     let after = &text[cursor..];
     let word_start = before
@@ -437,50 +439,130 @@ pub fn complete_input(
         return None;
     }
 
-    let replacement = if word_start == 0 && prefix.starts_with('/') {
+    let candidates: Vec<String> = if word_start == 0 && prefix.starts_with('/') {
         let cmd_prefix = prefix[1..].to_ascii_lowercase();
-        let matched = registry
+        registry
             .names()
             .into_iter()
-            .find(|name| name.starts_with(&cmd_prefix))?;
-        format!("/{matched} ")
+            .filter(|name| name.starts_with(&cmd_prefix))
+            .map(|name| format!("/{name} "))
+            .collect()
     } else if prefix.starts_with('#') || prefix.starts_with('&') {
         let low = prefix.to_ascii_lowercase();
         let active_net = state.active_buffer.as_ref().map(|b| b.network.as_str());
-        let matched = state
+        state
             .buffers
             .values()
             .filter(|b| active_net.is_none_or(|n| b.id.network == n))
-            .find(|b| b.display_name.to_ascii_lowercase().starts_with(&low))?;
-        format!("{} ", matched.display_name)
+            .filter(|b| b.display_name.to_ascii_lowercase().starts_with(&low))
+            .map(|b| format!("{} ", b.display_name))
+            .collect()
     } else {
         let low = prefix.to_ascii_lowercase();
         let buf = state.current_buffer()?;
-        // Prefer recency-weighted nicks first, then fall back to sorted member list.
-        let matched = buf
+        // Prefer recency-weighted nicks first, then remaining sorted members (deduplicated).
+        let mut nicks: Vec<String> = buf
             .recent_nicks
             .iter()
-            .find(|n| n.to_ascii_lowercase().starts_with(&low))
+            .filter(|n| n.to_ascii_lowercase().starts_with(&low))
             .cloned()
-            .or_else(|| {
-                buf.members
-                    .iter()
-                    .find(|m| m.nick.to_ascii_lowercase().starts_with(&low))
-                    .map(|m| m.nick.clone())
-            })?;
-        if word_start == 0 {
-            format!("{matched}: ")
-        } else {
-            format!("{matched} ")
+            .collect();
+        for m in &buf.members {
+            if m.nick.to_ascii_lowercase().starts_with(&low)
+                && !nicks.iter().any(|n| n.eq_ignore_ascii_case(&m.nick))
+            {
+                nicks.push(m.nick.clone());
+            }
         }
+        nicks
+            .into_iter()
+            .map(|nick| {
+                if word_start == 0 {
+                    format!("{nick}: ")
+                } else {
+                    format!("{nick} ")
+                }
+            })
+            .collect()
     };
 
+    if candidates.is_empty() {
+        return None;
+    }
+    Some((word_start, candidates, after.to_string()))
+}
+
+/// Tab-completes slash commands, joined `#channel` names, or recency-weighted nicks
+/// at the current cursor position in `text` (returns the first match).
+#[must_use]
+pub fn complete_input(
+    text: &str,
+    cursor: usize,
+    state: &AppState,
+    registry: &CommandRegistry,
+) -> Option<(String, usize)> {
+    let (word_start, candidates, after) = completion_candidates(text, cursor, state, registry)?;
+    let replacement = &candidates[0];
     let mut new_text = String::with_capacity(word_start + replacement.len() + after.len());
-    new_text.push_str(&before[..word_start]);
-    new_text.push_str(&replacement);
+    new_text.push_str(&text[..word_start]);
+    new_text.push_str(replacement);
     let new_cursor = new_text.len();
-    new_text.push_str(after);
+    new_text.push_str(&after);
     Some((new_text, new_cursor))
+}
+
+/// Applies Tab completion to `state.input`, cycling through all matching candidates on
+/// repeated presses (`/` + Tab cycles all commands, `/t` + Tab cycles all `/t*` commands, etc.).
+pub fn complete_next(state: &mut AppState, registry: &CommandRegistry) -> bool {
+    // Continue an active completion cycle if the user pressed Tab again without editing.
+    if let Some(mut comp) = state.input.tab_completion.take() {
+        if state.input.text == comp.last_completed_text
+            && state.input.cursor == comp.last_completed_cursor
+            && !comp.candidates.is_empty()
+        {
+            comp.index = (comp.index + 1) % comp.candidates.len();
+            let replacement = &comp.candidates[comp.index];
+            let mut new_text = String::with_capacity(
+                comp.prefix_start + replacement.len() + comp.suffix_after.len(),
+            );
+            new_text.push_str(&state.input.text[..comp.prefix_start]);
+            new_text.push_str(replacement);
+            let new_cursor = new_text.len();
+            new_text.push_str(&comp.suffix_after);
+
+            comp.last_completed_text = new_text.clone();
+            comp.last_completed_cursor = new_cursor;
+            state.input.text = new_text;
+            state.input.cursor = new_cursor;
+            state.input.tab_completion = Some(comp);
+            return true;
+        }
+    }
+
+    let Some((word_start, candidates, after)) =
+        completion_candidates(&state.input.text, state.input.cursor, state, registry)
+    else {
+        return false;
+    };
+
+    let replacement = &candidates[0];
+    let mut new_text = String::with_capacity(word_start + replacement.len() + after.len());
+    new_text.push_str(&state.input.text[..word_start]);
+    new_text.push_str(replacement);
+    let new_cursor = new_text.len();
+    new_text.push_str(&after);
+
+    state.input.text = new_text.clone();
+    state.input.cursor = new_cursor;
+    state.input.tab_completion = Some(TabCompletionState {
+        prefix_start: word_start,
+        candidates,
+        index: 0,
+        suffix_after: after,
+        last_completed_text: new_text,
+        last_completed_cursor: new_cursor,
+    });
+    true
 }
 
 fn rpc<P: serde::Serialize>(method: &str, params: P) -> Result<CommandOutcome, TuiError> {
@@ -594,5 +676,27 @@ mod tests {
         // Tab complete recency-weighted nick at start of line
         let (txt, _) = complete_input("al", 2, &state, &reg).unwrap();
         assert_eq!(txt, "alice: ");
+
+        // Cycling Tab completion: `/` + Tab cycles through all commands
+        state.input.text = "/".into();
+        state.input.cursor = 1;
+        assert!(complete_next(&mut state, &reg));
+        let first_cmd = state.input.text.clone();
+        assert!(complete_next(&mut state, &reg));
+        let second_cmd = state.input.text.clone();
+        assert_ne!(first_cmd, second_cmd);
+
+        // Cycling Tab completion: `/n` + Tab cycles `/names `, `/nick `, `/notice `, `/names `
+        state.input.text = "/n".into();
+        state.input.cursor = 2;
+        state.input.tab_completion = None;
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/names ");
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/nick ");
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/notice ");
+        assert!(complete_next(&mut state, &reg));
+        assert_eq!(state.input.text, "/names ");
     }
 }

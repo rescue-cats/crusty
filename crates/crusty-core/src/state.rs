@@ -600,25 +600,16 @@ impl NetworkState {
                     set_at: None,
                 });
             }
-            // 333 RPL_TOPICWHOTIME
+            // 333 RPL_TOPICWHOTIME (metadata only; 332 already emitted TopicChanged)
             333 if params.len() >= 4 => {
                 let channel = params[1].clone();
                 let set_by = Some(params[2].clone());
                 let set_at = params[3].parse::<u64>().ok();
                 let key = self.isupport.casemapping.fold(&channel);
-                let topic = if let Some(ch) = self.channels.get_mut(&key) {
-                    ch.topic_set_by = set_by.clone();
+                if let Some(ch) = self.channels.get_mut(&key) {
+                    ch.topic_set_by = set_by;
                     ch.topic_set_at = set_at;
-                    ch.topic.clone()
-                } else {
-                    None
-                };
-                tr.events.push(CoreEvent::TopicChanged {
-                    channel,
-                    topic,
-                    set_by,
-                    set_at,
-                });
+                }
             }
             // 353 RPL_NAMREPLY: <client> <symbol> <channel> :<names>
             353 if params.len() >= 4 => {
@@ -874,9 +865,11 @@ impl NetworkState {
             }
         } else if self.isupport.is_channel(target) {
             let chan_key = self.isupport.casemapping.fold(target);
+            let mut members_snapshot: Option<(String, Vec<MemberState>)> = None;
             if let Some(ch) = self.channels.get_mut(&chan_key) {
                 let mut adding = true;
                 let mut arg_idx = 1usize;
+                let mut members_changed = false;
                 for m in modes[0].chars() {
                     match m {
                         '+' => adding = true,
@@ -893,9 +886,14 @@ impl NetworkState {
                                                 member
                                                     .prefixes
                                                     .sort_by_key(|p| self.isupport.prefix_rank(*p));
+                                                members_changed = true;
                                             }
                                         } else {
+                                            let before = member.prefixes.len();
                                             member.prefixes.retain(|p| *p != sym);
+                                            if member.prefixes.len() != before {
+                                                members_changed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -912,6 +910,14 @@ impl NetworkState {
                         }
                     }
                 }
+                if members_changed {
+                    members_snapshot =
+                        Some((ch.name.clone(), ch.members.values().cloned().collect()));
+                }
+            }
+            if let Some((channel, members)) = members_snapshot {
+                tr.events
+                    .push(CoreEvent::ChannelNamesUpdated { channel, members });
             }
         }
         tr.events.push(CoreEvent::ModeChanged {
@@ -1076,6 +1082,32 @@ mod tests {
             [CoreEvent::ChannelNamesUpdated { channel, members }]
                 if channel == "#rust" && members.len() == 2
         ));
+
+        // 332 emits TopicChanged once; 333 updates metadata without emitting a duplicate event
+        let tr332 = state
+            .handle_message(
+                Message::parse_str(":srv 332 crusty2 #rust :Rust discussion\r\n").unwrap(),
+                now,
+                "2026Z",
+            )
+            .unwrap();
+        assert!(matches!(
+            tr332.events.as_slice(),
+            [CoreEvent::TopicChanged { channel, topic: Some(t), .. }]
+                if channel == "#rust" && t == "Rust discussion"
+        ));
+        let tr333 = state
+            .handle_message(
+                Message::parse_str(":srv 333 crusty2 #rust alice!u@h 1700000000\r\n").unwrap(),
+                now,
+                "2026Z",
+            )
+            .unwrap();
+        assert!(tr333.events.is_empty());
+        assert_eq!(
+            state.channel("#rust").unwrap().topic_set_by.as_deref(),
+            Some("alice!u@h")
+        );
 
         // BATCH accumulation
         state
