@@ -231,9 +231,6 @@ pub async fn handle_action(
             mark_active_read(client, state).await;
         }
         Action::CloseBufferStart => {
-            if state.focused_pane != FocusedPane::BufferTree {
-                return;
-            }
             let Some(buf) = state.current_buffer() else {
                 return;
             };
