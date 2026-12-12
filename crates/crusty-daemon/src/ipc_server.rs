@@ -545,6 +545,7 @@ async fn dispatch_rpc_inner(
             } else {
                 HistoryCursor::Latest
             };
+            let _ = ctx.storage.flush().await;
             let rows = ctx
                 .storage
                 .fetch_history(&p.network, &p.target.to_ascii_lowercase(), cursor, p.limit)

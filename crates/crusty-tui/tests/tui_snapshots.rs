@@ -536,6 +536,58 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
         .iter()
         .any(|m| m.text.contains("/whois <nick>")));
 
+    // prepend_history marks history_loaded, deduplicates live messages, and sets exhausted
+    let dm_id = BufferId::new("libera", "carol");
+    state.ensure_buffer("libera", "carol");
+    let dm = state.buffers.get_mut(&dm_id).unwrap();
+    assert!(!dm.history_loaded);
+    dm.push_message(
+        crusty_tui::state::DisplayMessage {
+            id: None,
+            ts_ms: 1_700_000_000_000,
+            sender: Some("carol".into()),
+            kind: "privmsg".into(),
+            text: "hey there".into(),
+            is_highlight: false,
+            is_echo: false,
+        },
+        true,
+    );
+    dm.prepend_history(
+        vec![
+            crusty_ipc::HistoryMessageDto {
+                id: 1,
+                network: "libera".into(),
+                target: "carol".into(),
+                ts_ms: 1_699_999_900_000,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("carol".into()),
+                body: "older msg".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 2,
+                network: "libera".into(),
+                target: "carol".into(),
+                ts_ms: 1_700_000_000_500,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("carol".into()),
+                body: "hey there".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+        ],
+        50,
+    );
+    assert!(dm.history_loaded);
+    assert!(dm.history_exhausted);
+    assert_eq!(dm.messages.len(), 2);
+    assert_eq!(dm.messages[0].text, "older msg");
+    assert_eq!(dm.messages[1].text, "hey there");
+
     drop(client);
     server_task.await.unwrap();
 }

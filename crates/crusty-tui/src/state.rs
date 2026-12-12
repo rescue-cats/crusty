@@ -86,6 +86,7 @@ pub struct BufferState {
     pub last_read_index: Option<usize>,
     pub scroll_offset: usize,
     pub selected_nick_index: usize,
+    pub history_loaded: bool,
     pub history_exhausted: bool,
     pub loading_history: bool,
     /// Recently active nicks in this buffer (newest first) for tab completion.
@@ -108,6 +109,7 @@ impl BufferState {
             last_read_index: None,
             scroll_offset: 0,
             selected_nick_index: 0,
+            history_loaded: false,
             history_exhausted: false,
             loading_history: false,
             recent_nicks: VecDeque::new(),
@@ -130,15 +132,25 @@ impl BufferState {
         self.messages.push(msg);
     }
 
-    pub fn prepend_history(&mut self, rows: Vec<HistoryMessageDto>) {
-        if rows.is_empty() {
+    pub fn prepend_history(&mut self, rows: Vec<HistoryMessageDto>, requested: usize) {
+        self.history_loaded = true;
+        if rows.len() < requested {
             self.history_exhausted = true;
+        }
+        if rows.is_empty() {
             self.loading_history = false;
             return;
         }
         let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
         for r in rows {
-            let dup = self.messages.iter().any(|m| m.id == Some(r.id));
+            let dup = self.messages.iter().any(|m| {
+                m.id == Some(r.id)
+                    || (m.id.is_none()
+                        && m.sender == r.sender_nick
+                        && m.kind == r.kind
+                        && m.text == r.body
+                        && (m.ts_ms - r.ts_ms).abs() <= 5_000)
+            });
             if !dup {
                 incoming.push(DisplayMessage {
                     id: Some(r.id),
