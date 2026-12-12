@@ -858,3 +858,199 @@ channels = ["#test"]
     .await;
     daemon_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn local_echo_and_persistence_without_echo_message_cap() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let xdg = test_xdg(dir.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+    let sock_path = xdg.runtime_dir.join("noecho.sock");
+    let cfg_path = xdg.default_config_path();
+
+    let config_toml = format!(
+        r##"
+[ipc]
+unix_socket = "{sock}"
+
+[storage]
+db_path = "{db}"
+
+[networks.noecho]
+server = "irc.noecho.local"
+port = 6667
+tls = false
+nick = "catz"
+auto_connect = true
+channels = ["#test"]
+"##,
+        sock = sock_path.display(),
+        db = xdg.data_dir.join("noecho.db").display(),
+    );
+    std::fs::write(&cfg_path, config_toml).unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let server_stream = connector.register_stream("noecho").await;
+
+    let ircd_task = tokio::spawn(async move {
+        let (r, w) = tokio::io::split(server_stream);
+        let mut reader = IrcFrameReader::new(r);
+        let mut writer = IrcFrameWriter::new(w);
+
+        let mut saw_cap_end = false;
+        while !saw_cap_end {
+            let msg = reader.read_message().await.unwrap().unwrap();
+            match msg.command.as_str() {
+                "CAP" if msg.params.first().map(String::as_str) == Some("LS") => {
+                    // Intentionally omit `echo-message` (like Libera.chat / Solanum)
+                    writer
+                        .write_message(
+                            &":mock.ircd CAP * LS :server-time multi-prefix"
+                                .parse()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                "CAP" if msg.params.first().map(String::as_str) == Some("REQ") => {
+                    let req = msg.params.get(1).cloned().unwrap_or_default();
+                    writer
+                        .write_message(&format!(":mock.ircd CAP * ACK :{req}").parse().unwrap())
+                        .await
+                        .unwrap();
+                }
+                "CAP" if msg.params.first().map(String::as_str) == Some("END") => {
+                    saw_cap_end = true;
+                }
+                _ => {}
+            }
+        }
+
+        writer
+            .write_message(
+                &":mock.ircd 001 catz :Welcome to NoEcho IRC"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let join_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(join_msg.command, "JOIN");
+        writer
+            .write_message(&":catz!u@h JOIN #test".parse().unwrap())
+            .await
+            .unwrap();
+
+        let names_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(names_msg.command, "NAMES");
+
+        // Expect PRIVMSG from client; do NOT echo it back.
+        let privmsg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for PRIVMSG")
+            .unwrap()
+            .expect("expected PRIVMSG");
+        assert_eq!(privmsg.command, "PRIVMSG");
+        assert_eq!(privmsg.params, vec!["#test", "hello without echo"]);
+    });
+
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("noecho.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg, connector)
+        .await
+        .unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let mut client = connect_unix(&sock_path).await.unwrap();
+    let hello = send_rpc(
+        &mut client,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "test-tui".into(),
+            token: None,
+            subscriptions: Some(SubscriptionFilter {
+                networks: Some(vec!["noecho".into()]),
+                event_kinds: Some(vec!["message.received".into()]),
+            }),
+        },
+    )
+    .await;
+    assert!(hello.error.is_none());
+
+    // Wait briefly for registration + JOIN
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let send_resp = send_rpc(
+        &mut client,
+        2,
+        methods::MESSAGE_SEND,
+        &MessageSendParams {
+            network: "noecho".into(),
+            target: "#test".into(),
+            text: "hello without echo".into(),
+        },
+    )
+    .await;
+    assert!(send_resp.error.is_none());
+
+    // Daemon must synthesize a local echo event
+    let ev = read_next_event(&mut client).await;
+    match ev.event {
+        IpcEvent::MessageReceived {
+            network,
+            target,
+            sender,
+            text,
+            is_echo,
+            ..
+        } => {
+            assert_eq!(network, "noecho");
+            assert_eq!(target, "#test");
+            assert_eq!(sender.as_deref(), Some("catz"));
+            assert_eq!(text, "hello without echo");
+            assert!(is_echo);
+        }
+        other => panic!("expected synthesized message.received echo, got {other:?}"),
+    }
+
+    // And the local echo must be persisted to SQLite history
+    let fetch_resp = send_rpc(
+        &mut client,
+        3,
+        methods::HISTORY_FETCH,
+        &HistoryFetchParams {
+            network: "noecho".into(),
+            target: "#test".into(),
+            before_id: None,
+            after_id: None,
+            before_ts_ms: None,
+            after_ts_ms: None,
+            limit: 10,
+        },
+    )
+    .await;
+    let fetched: HistoryFetchResult = serde_json::from_value(fetch_resp.result.unwrap()).unwrap();
+    assert!(fetched
+        .messages
+        .iter()
+        .any(|m| m.body == "hello without echo" && m.sender_nick.as_deref() == Some("catz")));
+
+    ircd_task.await.unwrap();
+
+    let _ = send_rpc(
+        &mut client,
+        4,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    daemon_task.await.unwrap();
+}

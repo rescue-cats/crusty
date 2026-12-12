@@ -587,6 +587,123 @@ async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
     assert_eq!(dm.messages.len(), 2);
     assert_eq!(dm.messages[0].text, "older msg");
     assert_eq!(dm.messages[1].text, "hey there");
+    assert_eq!(dm.messages[1].id, Some(2));
+
+    drop(client);
+    server_task.await.unwrap();
+}
+
+#[test]
+fn history_loading_and_exhausted_visual_feedback() {
+    let mut state = sample_state();
+    let id = BufferId::new("libera", "#rust");
+
+    // 1. While loading older history, both chat banner and status bar indicate loading.
+    {
+        let buf = state.buffers.get_mut(&id).unwrap();
+        buf.loading_history = true;
+        buf.scroll_offset = 100; // scrolled to top
+    }
+    let loading_frame = render_to_string(&state, 100, 20);
+    assert!(
+        loading_frame.contains("Loading older history..."),
+        "expected top loading banner:\n{loading_frame}"
+    );
+    assert!(
+        loading_frame.contains("[loading history...]"),
+        "expected status bar loading indicator:\n{loading_frame}"
+    );
+
+    // 2. Once history is exhausted, top banner indicates beginning of history.
+    {
+        let buf = state.buffers.get_mut(&id).unwrap();
+        buf.loading_history = false;
+        buf.history_loaded = true;
+        buf.history_exhausted = true;
+    }
+    let exhausted_frame = render_to_string(&state, 100, 20);
+    assert!(
+        exhausted_frame.contains("Beginning of history"),
+        "expected beginning-of-history banner:\n{exhausted_frame}"
+    );
+    assert!(
+        !exhausted_frame.contains("[loading history...]"),
+        "loading indicator should clear once finished:\n{exhausted_frame}"
+    );
+}
+
+#[tokio::test]
+async fn scroll_up_clamps_to_max_scroll_and_fetches_at_top() {
+    let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = crusty_ipc::IpcConnection::new(server_stream);
+        while let Ok(Some(frame)) = conn.read_frame().await {
+            if let WireFrame::Request(req) = frame {
+                let result = match req.method.as_str() {
+                    methods::SESSION_HELLO => serde_json::to_value(SessionHelloResult {
+                        server_version: "0.1.0".into(),
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        session_id: "sess-hist".into(),
+                        last_seq: 1,
+                    })
+                    .unwrap(),
+                    methods::HISTORY_FETCH => {
+                        serde_json::to_value(crusty_ipc::HistoryFetchResult {
+                            messages: vec![crusty_ipc::HistoryMessageDto {
+                                id: 10,
+                                network: "libera".into(),
+                                target: "#rust".into(),
+                                ts_ms: 1_700_000_000_000,
+                                msgid: None,
+                                kind: "privmsg".into(),
+                                sender_nick: Some("alice".into()),
+                                body: "from sqlite".into(),
+                                tags: BTreeMap::new(),
+                                is_highlight: false,
+                            }],
+                        })
+                        .unwrap()
+                    }
+                    _ => serde_json::json!({ "ok": true }),
+                };
+                conn.send_response(RpcResponse::ok(req.id, &result).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let (client, _hello, _ev_rx) = IpcClient::from_connection(
+        crusty_ipc::IpcConnection::new(client_stream),
+        "test-tui",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let registry = CommandRegistry::with_defaults();
+    let mut state = sample_state();
+    let id = BufferId::new("libera", "#rust");
+
+    // Simulate a rendered viewport where max_scroll = 8 (much smaller than messages.len())
+    {
+        let buf = state.buffers.get_mut(&id).unwrap();
+        buf.history_loaded = true;
+        buf.history_exhausted = false;
+        buf.last_max_scroll.set(8);
+    }
+
+    // A single PageUp (10) clamps scroll_offset to 8 and immediately triggers history.fetch
+    handle_action(Action::ScrollUp(10), &mut state, &client, &registry).await;
+    let buf = &state.buffers[&id];
+    assert_eq!(buf.scroll_offset, 8);
+    assert!(buf.messages.iter().any(|m| m.text == "from sqlite"));
+    assert!(buf.history_exhausted);
+    assert!(state
+        .status_notice
+        .as_deref()
+        .is_some_and(|s| s.contains("beginning of history")));
 
     drop(client);
     server_task.await.unwrap();

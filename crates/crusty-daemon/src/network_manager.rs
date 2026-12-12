@@ -405,22 +405,110 @@ impl NetworkManager {
         message: Message,
         priority: Priority,
     ) -> Result<(), DaemonError> {
-        let tx = {
+        let (tx, snapshot) = {
             let guard = self.networks.read().await;
             let entry = guard
                 .get(network)
                 .ok_or_else(|| DaemonError::NetworkNotFound(network.to_string()))?;
-            entry
+            let tx = entry
                 .ctrl_tx
                 .clone()
-                .ok_or_else(|| DaemonError::NetworkNotConnected(network.to_string()))?
+                .ok_or_else(|| DaemonError::NetworkNotConnected(network.to_string()))?;
+            (tx, Arc::clone(&entry.snapshot))
         };
+
+        if snapshot.read().await.phase != ConnectionPhase::Registered {
+            return Err(DaemonError::NetworkNotConnected(network.to_string()));
+        }
 
         tx.try_send(SupervisorControl::Send(SessionCommand::Send {
             message,
             priority,
         }))
-        .map_err(|_| DaemonError::RateLimited(network.to_string()))
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => DaemonError::RateLimited(network.to_string()),
+            mpsc::error::TrySendError::Closed(_) => {
+                DaemonError::NetworkNotConnected(network.to_string())
+            }
+        })
+    }
+
+    /// Sends a chat message (`PRIVMSG`, `NOTICE`, or CTCP `ACTION`) and synthesizes a local
+    /// echo (stored in SQLite and published on the event bus) when the upstream server has
+    /// not negotiated IRCv3 `echo-message`.
+    pub async fn send_chat_message(
+        &self,
+        network: &str,
+        target: String,
+        kind: MessageKind,
+        display_text: String,
+    ) -> Result<(), DaemonError> {
+        let wire_msg = match kind {
+            MessageKind::Notice => {
+                Message::new("NOTICE", vec![target.clone(), display_text.clone()])
+            }
+            MessageKind::Action => Message::new(
+                "PRIVMSG",
+                vec![
+                    target.clone(),
+                    CtcpMessage::Action(display_text.clone()).to_wire(),
+                ],
+            ),
+            _ => Message::new("PRIVMSG", vec![target.clone(), display_text.clone()]),
+        };
+
+        self.send_message(network, wire_msg, Priority::Interactive)
+            .await?;
+
+        let snap_lock = {
+            let guard = self.networks.read().await;
+            guard.get(network).map(|entry| Arc::clone(&entry.snapshot))
+        };
+        let Some(snap_lock) = snap_lock else {
+            return Ok(());
+        };
+        let (nick, has_echo) = {
+            let snap = snap_lock.read().await;
+            (snap.nick.clone(), snap.active_caps.contains("echo-message"))
+        };
+
+        if !has_echo {
+            let target_kind = if target.starts_with('#') || target.starts_with('&') {
+                TargetKind::Channel
+            } else {
+                TargetKind::Query
+            };
+            let ts_ms = now_unix_ms();
+            self.storage.enqueue(NewMessage {
+                network: network.to_string(),
+                target: target.to_ascii_lowercase(),
+                target_display: target.clone(),
+                target_kind,
+                ts_ms,
+                msgid: None,
+                kind,
+                sender_nick: Some(nick.clone()),
+                sender_mask: None,
+                account: None,
+                body: display_text.clone(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            });
+            self.event_bus.publish(IpcEvent::MessageReceived {
+                network: network.to_string(),
+                target,
+                sender: Some(nick),
+                kind: kind.as_str().to_string(),
+                text: display_text,
+                msgid: None,
+                server_time: None,
+                tags: BTreeMap::new(),
+                is_highlight: false,
+                is_echo: true,
+            });
+        }
+
+        Ok(())
     }
 
     /// Lists all configured networks and their live state snapshots.
@@ -540,6 +628,10 @@ async fn run_network_supervisor(
 ) {
     let mut backoff = ReconnectBackoff::new(conn_cfg.reconnect);
     let mut matcher = HighlightMatcher::new(&conn_cfg.identity.nick, &initial_highlights);
+    let mut tracked_channels: BTreeMap<String, String> = auto_join_channels
+        .into_iter()
+        .map(|ch| (ch.to_ascii_lowercase(), ch))
+        .collect();
 
     loop {
         update_phase(
@@ -616,7 +708,7 @@ async fn run_network_supervisor(
                         Some(ev) => {
                             if matches!(ev, CoreEvent::Registered { .. }) {
                                 backoff.on_registered(std::time::Instant::now());
-                                for ch in &auto_join_channels {
+                                for ch in tracked_channels.values() {
                                     let _ = sess_cmd_tx.try_send(SessionCommand::Send {
                                         message: Message::new("JOIN", vec![ch.clone()]),
                                         priority: Priority::Interactive,
@@ -628,10 +720,24 @@ async fn run_network_supervisor(
                                 ..
                             } = ev
                             {
+                                tracked_channels
+                                    .insert(channel.to_ascii_lowercase(), channel.clone());
                                 let _ = sess_cmd_tx.try_send(SessionCommand::Send {
                                     message: Message::new("NAMES", vec![channel.clone()]),
                                     priority: Priority::Interactive,
                                 });
+                            } else if let CoreEvent::ChannelParted {
+                                ref channel,
+                                is_self: true,
+                                ..
+                            }
+                            | CoreEvent::ChannelKicked {
+                                ref channel,
+                                is_self: true,
+                                ..
+                            } = ev
+                            {
+                                tracked_channels.remove(&channel.to_ascii_lowercase());
                             }
                             handle_core_event(
                                 &net_name,
@@ -799,6 +905,14 @@ async fn update_phase(
     let nick = {
         let mut snap = snapshot.write().await;
         snap.phase = phase;
+        if matches!(
+            phase,
+            ConnectionPhase::Disconnected
+                | ConnectionPhase::Connecting
+                | ConnectionPhase::Reconnecting
+        ) {
+            snap.active_caps.clear();
+        }
         if phase == ConnectionPhase::Disconnected {
             snap.channels.clear();
         }

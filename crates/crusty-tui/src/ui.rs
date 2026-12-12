@@ -189,6 +189,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
 
     // Message viewport
     let inner_height = msg_area.height.saturating_sub(2) as usize;
+    let inner_width = msg_area.width.saturating_sub(2) as usize;
     let lines = build_message_lines(
         buf,
         &state.layout.timestamp_format,
@@ -196,8 +197,12 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
         theme,
         msg_area.width,
     );
-    let total_lines = lines.len();
+    let total_lines: usize = lines
+        .iter()
+        .map(|l| wrapped_line_rows(l, inner_width))
+        .sum();
     let max_scroll = total_lines.saturating_sub(inner_height);
+    buf.last_max_scroll.set(max_scroll);
     let offset_from_bottom = buf.scroll_offset.min(max_scroll);
     let scroll_top = max_scroll.saturating_sub(offset_from_bottom);
 
@@ -212,6 +217,40 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
     frame.render_widget(messages_widget, msg_area);
 }
 
+/// Estimates how many visual rows a single `Line` occupies when word-wrapped to `width`.
+fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let total_w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+    if total_w <= width {
+        return 1;
+    }
+    // Simulate greedy word-wrapping matching Ratatui's `Wrap { trim: false }`.
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for span in &line.spans {
+        let mut iter = span.content.split_inclusive(char::is_whitespace);
+        for chunk in &mut iter {
+            let w = chunk.width();
+            if w == 0 {
+                continue;
+            }
+            if col > 0 && col + w > width {
+                rows += 1;
+                col = 0;
+            }
+            if w > width {
+                rows += (w - 1) / width;
+                col = ((w - 1) % width) + 1;
+            } else {
+                col += w;
+            }
+        }
+    }
+    rows
+}
+
 fn build_message_lines(
     buf: &BufferState,
     ts_format: &str,
@@ -219,8 +258,30 @@ fn build_message_lines(
     theme: &Theme,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let mut lines = Vec::with_capacity(buf.messages.len() + 1);
+    let mut lines = Vec::with_capacity(buf.messages.len() + 2);
     let divider_width = width.saturating_sub(4).max(16) as usize;
+
+    if buf.kind != BufferKind::Server {
+        if buf.loading_history {
+            let label = " Loading older history... ";
+            let side = divider_width.saturating_sub(label.len()) / 2;
+            let bar = format!("{}{label}{}", "─".repeat(side), "─".repeat(side));
+            lines.push(Line::from(Span::styled(
+                bar,
+                Style::default()
+                    .fg(theme.system_fg)
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        } else if buf.history_loaded && buf.history_exhausted && !buf.messages.is_empty() {
+            let label = " Beginning of history ";
+            let side = divider_width.saturating_sub(label.len()) / 2;
+            let bar = format!("{}{label}{}", "─".repeat(side), "─".repeat(side));
+            lines.push(Line::from(Span::styled(
+                bar,
+                Style::default().fg(theme.system_fg),
+            )));
+        }
+    }
 
     for (idx, msg) in buf.messages.iter().enumerate() {
         if buf.last_read_index == Some(idx) {
@@ -375,6 +436,11 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
         } else {
             String::new()
         };
+        let loading_part = if buf.loading_history {
+            " [loading history...]"
+        } else {
+            ""
+        };
         let notice = state
             .status_notice
             .as_deref()
@@ -382,7 +448,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
             .unwrap_or_default();
 
         format!(
-            " [{}/{}] [nick: {nick}]{away_part}{modes} [{phase}]{unread_part}{notice}",
+            " [{}/{}] [nick: {nick}]{away_part}{modes} [{phase}]{unread_part}{loading_part}{notice}",
             buf.id.network, buf.display_name
         )
     } else {

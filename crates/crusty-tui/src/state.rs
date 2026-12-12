@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 
 use crusty_ipc::{
@@ -85,6 +86,8 @@ pub struct BufferState {
     pub has_highlight: bool,
     pub last_read_index: Option<usize>,
     pub scroll_offset: usize,
+    /// Last rendered maximum scroll offset (in wrapped visual rows), updated by `ui::draw`.
+    pub last_max_scroll: Cell<usize>,
     pub selected_nick_index: usize,
     pub history_loaded: bool,
     pub history_exhausted: bool,
@@ -108,6 +111,7 @@ impl BufferState {
             has_highlight: false,
             last_read_index: None,
             scroll_offset: 0,
+            last_max_scroll: Cell::new(0),
             selected_nick_index: 0,
             history_loaded: false,
             history_exhausted: false,
@@ -143,25 +147,28 @@ impl BufferState {
         }
         let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
         for r in rows {
-            let dup = self.messages.iter().any(|m| {
+            if let Some(existing) = self.messages.iter_mut().find(|m| {
                 m.id == Some(r.id)
                     || (m.id.is_none()
                         && m.sender == r.sender_nick
                         && m.kind == r.kind
                         && m.text == r.body
                         && (m.ts_ms - r.ts_ms).abs() <= 5_000)
-            });
-            if !dup {
-                incoming.push(DisplayMessage {
-                    id: Some(r.id),
-                    ts_ms: r.ts_ms,
-                    sender: r.sender_nick,
-                    kind: r.kind,
-                    text: r.body,
-                    is_highlight: r.is_highlight,
-                    is_echo: false,
-                });
+            }) {
+                if existing.id.is_none() {
+                    existing.id = Some(r.id);
+                }
+                continue;
             }
+            incoming.push(DisplayMessage {
+                id: Some(r.id),
+                ts_ms: r.ts_ms,
+                sender: r.sender_nick,
+                kind: r.kind,
+                text: r.body,
+                is_highlight: r.is_highlight,
+                is_echo: false,
+            });
         }
         let added = incoming.len();
         if added > 0 {
