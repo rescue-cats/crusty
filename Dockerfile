@@ -51,11 +51,11 @@ RUN set -eu; \
     echo "fn main() {}" > crates/crusty-daemon/src/main.rs; \
     echo "fn main() {}" > crates/crusty-tui/src/main.rs
 
-RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=crusty-target-release,target=/app/target \
-    set -eu; \
-    cargo build --release --workspace; \
+# Pre-fetch & pre-compile all workspace dependencies (+ dev-deps) directly into
+# the image layer (NOT a cache mount) so remote BuildKit caches (GHCR) persist
+# compiled third-party crates across PRs and runners.
+RUN set -eu; \
+    cargo test --release --workspace --no-run; \
     rm -rf /app/target/release/.fingerprint/crusty-* \
            /app/target/release/deps/libcrusty_* \
            /app/target/release/deps/crusty_* \
@@ -68,9 +68,27 @@ RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry
 FROM deps AS test-deps
 RUN apk add --no-cache git && rustup component add rustfmt clippy
 COPY --from=test-tools /usr/local/cargo/bin/cargo-deny /usr/local/cargo/bin/cargo-deny
+RUN set -eu; \
+    cargo clippy --release --workspace --all-targets --all-features; \
+    rm -rf /app/target/release/.fingerprint/crusty-* \
+           /app/target/release/deps/libcrusty_* \
+           /app/target/release/deps/crusty_*
 
 # ------------------------------------------------------------------------------
-# Source stage (shared by e2e and builder)
+# Cached static musl dependency stage for release binaries
+# ------------------------------------------------------------------------------
+FROM deps AS deps-static
+RUN set -eu; \
+    HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"; \
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace --bins --target "${HOST_TRIPLE}"; \
+    rm -rf "/app/target/${HOST_TRIPLE}/release/.fingerprint/crusty-"* \
+           "/app/target/${HOST_TRIPLE}/release/deps/libcrusty_"* \
+           "/app/target/${HOST_TRIPLE}/release/deps/crusty_"* \
+           "/app/target/${HOST_TRIPLE}/release/crusty" \
+           "/app/target/${HOST_TRIPLE}/release/crustyd"
+
+# ------------------------------------------------------------------------------
+# Source stage (shared by e2e)
 # ------------------------------------------------------------------------------
 FROM deps AS source
 COPY crates ./crates
@@ -85,10 +103,7 @@ COPY crates ./crates
 COPY scripts ./scripts
 COPY deny.toml ./deny.toml
 
-RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=crusty-target-release,target=/app/target \
-    set -eu; \
+RUN set -eu; \
     cargo fmt --all -- --check; \
     cargo clippy --release --workspace --all-targets --all-features -- -D warnings; \
     cargo test --release --workspace; \
@@ -99,10 +114,7 @@ RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry
 # E2E Test Runner stage (runs against external/Dockerized Ergo IRCd)
 # ------------------------------------------------------------------------------
 FROM source AS e2e
-RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=crusty-target-release,target=/app/target \
-    set -eu; \
+RUN set -eu; \
     rm -f /app/target/release/deps/*e2e*; \
     cargo test --release --workspace --no-run; \
     mkdir -p /e2e-tests; \
@@ -112,11 +124,9 @@ ENTRYPOINT ["sh", "-c", "set -eu; for bin in /e2e-tests/*; do [ -x \"$bin\" ] &&
 # ------------------------------------------------------------------------------
 # Release Builder stage (static musl binaries, release-only)
 # ------------------------------------------------------------------------------
-FROM source AS builder
-RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=crusty-target-static,target=/app/target \
-    set -eu; \
+FROM deps-static AS builder
+COPY crates ./crates
+RUN set -eu; \
     HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"; \
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --workspace --bins --target "${HOST_TRIPLE}"; \
     mkdir -p /out; \

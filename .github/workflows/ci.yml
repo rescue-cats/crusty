@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: read
+  packages: write
 
 jobs:
   gates:
@@ -24,14 +25,21 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Log in to GHCR for cross-PR BuildKit cache
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Run containerized release test & audit gates
         uses: docker/build-push-action@v6
         with:
           context: .
           target: test
           push: false
-          cache-from: type=gha,scope=test
-          cache-to: type=gha,mode=max,scope=test
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:test
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:test,mode=max
 
       - name: Verify minimal runtime image builds
         uses: docker/build-push-action@v6
@@ -39,8 +47,10 @@ jobs:
           context: .
           target: runtime
           push: false
-          cache-from: type=gha,scope=runtime
-          cache-to: type=gha,mode=max,scope=runtime
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:runtime
+            type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:test
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:runtime,mode=max
 
   e2e:
     name: E2E (Dockerized Ergo IRCd)
@@ -57,6 +67,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Log in to GHCR for cross-PR BuildKit cache
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build E2E test image (release-only)
         uses: docker/build-push-action@v6
         with:
@@ -64,8 +81,10 @@ jobs:
           target: e2e
           load: true
           tags: crusty-e2e:ci
-          cache-from: type=gha,scope=e2e
-          cache-to: type=gha,mode=max,scope=e2e
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:e2e
+            type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:test
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:e2e,mode=max
 
       - name: Run E2E tests against Ergo IRCd
         run: |
