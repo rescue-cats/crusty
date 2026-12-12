@@ -384,8 +384,6 @@ pub struct NetworkConfig {
     pub sasl_mechanism: Option<String>,
     pub sasl_username: Option<String>,
     pub sasl_password: Option<SecretSource>,
-    pub nickserv_nick: Option<String>,
-    pub nickserv_password: Option<SecretSource>,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
     #[serde(default)]

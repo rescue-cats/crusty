@@ -25,22 +25,6 @@ use crate::storage_worker::StorageWorkerHandle;
 
 const SESSION_CMD_CAPACITY: usize = 512;
 const CORE_EVENT_CAPACITY: usize = 1024;
-const NICKSERV_IDENTIFY_COOLDOWN: Duration = Duration::from_secs(30);
-
-#[derive(Clone)]
-struct NickServAuth {
-    nick: String,
-    password: String,
-}
-
-impl std::fmt::Debug for NickServAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NickServAuth")
-            .field("nick", &self.nick)
-            .field("password", &"[REDACTED]")
-            .finish()
-    }
-}
 
 /// Pluggable upstream IRC stream connector (real TCP/TLS/SOCKS5 in production,
 /// deterministic `tokio::io::duplex` mock IRCd in tests).
@@ -278,18 +262,6 @@ impl NetworkManager {
         };
 
         let conn_cfg = cfg.to_connection_config(&self.xdg, allow_plaintext).await?;
-        let nickserv_auth = match &cfg.nickserv_password {
-            Some(secret) => {
-                let password = secret.resolve(allow_plaintext).await?;
-                let nick = cfg
-                    .nickserv_nick
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "NickServ".into());
-                Some(NickServAuth { nick, password })
-            }
-            None => None,
-        };
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(SESSION_CMD_CAPACITY);
         let net_name = name.to_string();
@@ -301,17 +273,8 @@ impl NetworkManager {
         let quit_msg = cfg.quit_message.clone();
 
         let task = tokio::spawn(run_network_supervisor(
-            net_name,
-            conn_cfg,
-            channels,
-            highlights,
-            quit_msg,
-            nickserv_auth,
-            snapshot,
-            ctrl_rx,
-            event_bus,
-            storage,
-            connector,
+            net_name, conn_cfg, channels, highlights, quit_msg, snapshot, ctrl_rx, event_bus,
+            storage, connector,
         ));
 
         let mut guard = self.networks.write().await;
@@ -394,8 +357,6 @@ impl NetworkManager {
             sasl_mechanism: None,
             sasl_username: None,
             sasl_password: None,
-            nickserv_nick: None,
-            nickserv_password: None,
             auto_connect: false,
             channels: params.auto_join,
             socks5_proxy: None,
@@ -571,7 +532,6 @@ async fn run_network_supervisor(
     auto_join_channels: Vec<String>,
     initial_highlights: Vec<String>,
     default_quit: Option<String>,
-    nickserv_auth: Option<NickServAuth>,
     snapshot: Arc<RwLock<NetworkSnapshot>>,
     mut ctrl_rx: mpsc::Receiver<SupervisorControl>,
     event_bus: EventBus,
@@ -648,11 +608,6 @@ async fn run_network_supervisor(
 
         let mut explicit_disconnect = false;
         let mut disconnect_done: Option<oneshot::Sender<()>> = None;
-        let mut nickserv_last_sent: Option<std::time::Instant> = None;
-        let nickserv_nick_ref = nickserv_auth
-            .as_ref()
-            .map(|a| a.nick.as_str())
-            .unwrap_or("NickServ");
 
         let session_result: Result<(), CoreError> = loop {
             tokio::select! {
@@ -677,49 +632,6 @@ async fn run_network_supervisor(
                                     message: Message::new("NAMES", vec![channel.clone()]),
                                     priority: Priority::Interactive,
                                 });
-                            } else if matches!(ev, CoreEvent::NickChanged { is_self: true, .. }) {
-                                // Allow auto-identify again if user switches back to a registered nick.
-                                nickserv_last_sent = None;
-                            } else if let CoreEvent::Privmsg {
-                                ref prefix,
-                                ref target,
-                                ref text,
-                                ..
-                            } = ev
-                            {
-                                if let Some(ref auth) = nickserv_auth {
-                                    let sender_nick = prefix.as_ref().and_then(|p| p.nick());
-                                    let current_nick = snapshot.read().await.nick.clone();
-                                    let from_nickserv = sender_nick
-                                        .is_some_and(|s| s.eq_ignore_ascii_case(&auth.nick));
-                                    let to_me = target.eq_ignore_ascii_case(&current_nick);
-                                    let cooldown_ok = nickserv_last_sent.is_none_or(|t| {
-                                        t.elapsed() >= NICKSERV_IDENTIFY_COOLDOWN
-                                    });
-                                    if from_nickserv
-                                        && to_me
-                                        && cooldown_ok
-                                        && is_nickserv_identify_prompt(text)
-                                    {
-                                        nickserv_last_sent = Some(std::time::Instant::now());
-                                        let _ = sess_cmd_tx.try_send(SessionCommand::Send {
-                                            message: Message::new(
-                                                "PRIVMSG",
-                                                vec![
-                                                    auth.nick.clone(),
-                                                    format!("IDENTIFY {}", auth.password),
-                                                ],
-                                            ),
-                                            priority: Priority::Interactive,
-                                        });
-                                        event_bus.publish(IpcEvent::ServerReply {
-                                            network: net_name.clone(),
-                                            target: None,
-                                            code: "NICKSERV".into(),
-                                            text: format!("Auto-identifying with {}...", auth.nick),
-                                        });
-                                    }
-                                }
                             }
                             handle_core_event(
                                 &net_name,
@@ -728,7 +640,6 @@ async fn run_network_supervisor(
                                 &mut matcher,
                                 &event_bus,
                                 &storage,
-                                nickserv_nick_ref,
                             )
                             .await;
                         }
@@ -785,7 +696,6 @@ async fn run_network_supervisor(
                             &mut matcher,
                             &event_bus,
                             &storage,
-                            nickserv_nick_ref,
                         )
                         .await;
                     }
@@ -908,7 +818,6 @@ async fn handle_core_event(
     matcher: &mut HighlightMatcher,
     event_bus: &EventBus,
     storage: &StorageWorkerHandle,
-    nickserv_nick: &str,
 ) {
     match ev {
         CoreEvent::PhaseChanged(phase) => {
@@ -1198,9 +1107,6 @@ async fn handle_core_event(
                 } else {
                     (target.clone(), TargetKind::Query)
                 };
-
-            let clean_text =
-                redact_nickserv_identify(&target_display, &clean_text, is_echo, nickserv_nick);
 
             storage.enqueue(NewMessage {
                 network: net_name.to_string(),
@@ -1603,111 +1509,6 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     Some((dt.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
-/// Strips mIRC color/formatting control codes before keyword matching.
-fn strip_irc_formatting(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x02' | '\x0F' | '\x11' | '\x16' | '\x1D' | '\x1E' | '\x1F' => {}
-            '\x03' => {
-                // Optional 1-2 fg digits, optional `,` + 1-2 bg digits
-                for _ in 0..2 {
-                    if chars.peek().is_some_and(char::is_ascii_digit) {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if chars.peek() == Some(&',') {
-                    chars.next();
-                    for _ in 0..2 {
-                        if chars.peek().is_some_and(char::is_ascii_digit) {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            '\x04' => {
-                // Optional 6 hex digits, optional `,` + 6 hex digits
-                for _ in 0..6 {
-                    if chars.peek().is_some_and(char::is_ascii_hexdigit) {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if chars.peek() == Some(&',') {
-                    chars.next();
-                    for _ in 0..6 {
-                        if chars.peek().is_some_and(char::is_ascii_hexdigit) {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Returns `true` if a direct message/notice from NickServ is asking the user to identify.
-fn is_nickserv_identify_prompt(text: &str) -> bool {
-    let lower = strip_irc_formatting(text).to_ascii_lowercase();
-    const IGNORE_PHRASES: &[&str] = &[
-        "you are now identified",
-        "password accepted",
-        "already identified",
-        "now recognized",
-        "você está identificado",
-        "voce esta identificado",
-        "já está identificado",
-        "ja esta identificado",
-        "senha aceita",
-    ];
-    if IGNORE_PHRASES.iter().any(|p| lower.contains(p)) {
-        return false;
-    }
-    const PROMPT_PHRASES: &[&str] = &[
-        "identify",
-        "identifique",
-        "registered and protected",
-        "this nick is owned by someone else",
-    ];
-    PROMPT_PHRASES.iter().any(|p| lower.contains(p))
-}
-
-/// Redacts outbound `IDENTIFY <password>` echoes sent to NickServ so passwords are never
-/// stored in SQLite or broadcast over IPC.
-fn redact_nickserv_identify(
-    target: &str,
-    text: &str,
-    is_echo: bool,
-    nickserv_nick: &str,
-) -> String {
-    if !is_echo {
-        return text.to_string();
-    }
-    let is_ns =
-        target.eq_ignore_ascii_case("NickServ") || target.eq_ignore_ascii_case(nickserv_nick);
-    if !is_ns {
-        return text.to_string();
-    }
-    let trimmed = text.trim_start();
-    if trimmed.len() > 9
-        && trimmed[..8].eq_ignore_ascii_case("IDENTIFY")
-        && trimmed.as_bytes()[8].is_ascii_whitespace()
-    {
-        return "IDENTIFY [REDACTED]".to_string();
-    }
-    text.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,48 +1577,5 @@ mod tests {
         assert_eq!(target.as_deref(), Some("*server*"));
         assert_eq!(code, "372");
         assert_eq!(text, "- Welcome to the server!");
-    }
-
-    #[test]
-    fn nickserv_prompt_detection_and_redaction() {
-        assert!(is_nickserv_identify_prompt(
-            "This nickname is registered and protected. If it is your nick, type /msg NickServ IDENTIFY password."
-        ));
-        assert!(is_nickserv_identify_prompt(
-            "\x02Este nick é registrado.\x02 Por favor identifique-se usando /msg NickServ IDENTIFY senha"
-        ));
-        assert!(is_nickserv_identify_prompt(
-            "Please identify via /msg NickServ identify <password>"
-        ));
-        // Confirmation / already-identified messages must NOT trigger re-identify
-        assert!(!is_nickserv_identify_prompt(
-            "You are now identified for catz."
-        ));
-        assert!(!is_nickserv_identify_prompt(
-            "Password accepted - you are now recognized."
-        ));
-        assert!(!is_nickserv_identify_prompt(
-            "Você está identificado como catz."
-        ));
-        assert!(!is_nickserv_identify_prompt("Hello there!"));
-
-        // Outbound echoes of IDENTIFY <password> to NickServ are redacted
-        assert_eq!(
-            redact_nickserv_identify("NickServ", "IDENTIFY s3cr3t", true, "NickServ"),
-            "IDENTIFY [REDACTED]"
-        );
-        assert_eq!(
-            redact_nickserv_identify("NickServ", "identify myaccount s3cr3t", true, "NickServ"),
-            "IDENTIFY [REDACTED]"
-        );
-        // Non-IDENTIFY or non-NickServ messages are left untouched
-        assert_eq!(
-            redact_nickserv_identify("NickServ", "INFO catz", true, "NickServ"),
-            "INFO catz"
-        );
-        assert_eq!(
-            redact_nickserv_identify("#rust", "IDENTIFY something", true, "NickServ"),
-            "IDENTIFY something"
-        );
     }
 }

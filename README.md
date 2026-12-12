@@ -34,12 +34,8 @@ channels = ["#rust"]
 # sasl_mechanism = "PLAIN"
 # sasl_username = "your_nick"
 # sasl_password = { env = "LIBERA_SASL_PASSWORD" }
-
-# Optional: automatic NickServ IDENTIFY on prompt (never plaintext by default)
-# nickserv_nick = "NickServ"
-# nickserv_password = { env = "LIBERA_NICKSERV_PASSWORD" }
-# nickserv_password = { file = "~/.config/crusty/nickserv.pass" }
-# nickserv_password = { command = ["pass", "show", "irc/libera"] }
+# sasl_password = { file = "~/.config/crusty/sasl.pass" }
+# sasl_password = { command = ["pass", "show", "irc/libera"] }
 ```
 
 > Secrets use `{ env = "..." }`, `{ file = "..." }`, or `{ command = [...] }`. Plaintext strings are rejected unless `allow_plaintext_secrets = true` is explicitly set at the top of `daemon.toml`.
