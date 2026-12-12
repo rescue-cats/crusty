@@ -117,13 +117,27 @@ impl XdgPaths {
 }
 
 /// Tagged secret provider per `docs/config.md` (no forced plaintext secrets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SecretSource {
     Env { env: String },
     File { file: PathBuf },
     Command { command: Vec<String> },
     Plaintext(String),
+}
+
+impl std::fmt::Debug for SecretSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Env { env } => f.debug_struct("Env").field("env", env).finish(),
+            Self::File { file } => f.debug_struct("File").field("file", file).finish(),
+            Self::Command { command } => f
+                .debug_struct("Command")
+                .field("program", &command.first())
+                .finish(),
+            Self::Plaintext(_) => f.write_str("Plaintext(<redacted>)"),
+        }
+    }
 }
 
 impl SecretSource {

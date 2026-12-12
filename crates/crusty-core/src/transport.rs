@@ -30,7 +30,7 @@ pub enum TlsVerifyMode {
 }
 
 /// TLS configuration for an IRC connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TlsConfig {
     pub verify_mode: TlsVerifyMode,
     /// Optional PEM-encoded client certificate chain (for mTLS / SASL `EXTERNAL`).
@@ -39,13 +39,44 @@ pub struct TlsConfig {
     pub client_key_pem: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("verify_mode", &self.verify_mode)
+            .field(
+                "client_cert_pem",
+                &self
+                    .client_cert_pem
+                    .as_ref()
+                    .map(|v| format!("<{} bytes>", v.len())),
+            )
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 /// SOCKS5 proxy configuration (RFC 1928 / RFC 1929) with remote DNS resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Socks5Config {
     /// Proxy `host:port` (e.g., `127.0.0.1:9050`).
     pub proxy_addr: String,
     /// Optional `(username, password)` for RFC 1929 authentication.
     pub auth: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for Socks5Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socks5Config")
+            .field("proxy_addr", &self.proxy_addr)
+            .field(
+                "auth",
+                &self.auth.as_ref().map(|(u, _)| (u.as_str(), "<redacted>")),
+            )
+            .finish()
+    }
 }
 
 /// Full transport configuration for connecting to an upstream IRC server.
@@ -478,25 +509,28 @@ impl<R: AsyncRead + Unpin> IrcFrameReader<R> {
     }
 
     /// Reads and parses the next IRC [`Message`], returning `Ok(None)` on clean EOF.
+    ///
+    /// Cancellation-safe: partial bytes already consumed from `BufReader` remain in
+    /// `self.buf` across calls if this future is dropped inside `tokio::select!`.
     pub async fn read_message(&mut self) -> Result<Option<Message>, TransportError> {
         loop {
-            self.buf.clear();
-            let mut total = 0usize;
             loop {
                 let available = self.reader.fill_buf().await?;
                 if available.is_empty() {
-                    if total == 0 {
+                    if self.buf.is_empty() {
                         return Ok(None);
                     }
                     break;
                 }
                 if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                     let take = pos + 1;
-                    if total + take > self.max_frame_len {
+                    let actual = self.buf.len() + take;
+                    if actual > self.max_frame_len {
                         self.reader.consume(take);
+                        self.buf.clear();
                         return Err(TransportError::Frame(ParseError::LineTooLong {
                             max: self.max_frame_len,
-                            actual: total + take,
+                            actual,
                         }));
                     }
                     self.buf.extend_from_slice(&available[..take]);
@@ -504,22 +538,25 @@ impl<R: AsyncRead + Unpin> IrcFrameReader<R> {
                     break;
                 }
                 let len = available.len();
-                if total + len > self.max_frame_len {
+                let actual = self.buf.len() + len;
+                if actual > self.max_frame_len {
+                    self.reader.consume(len);
+                    self.buf.clear();
                     return Err(TransportError::Frame(ParseError::LineTooLong {
                         max: self.max_frame_len,
-                        actual: total + len,
+                        actual,
                     }));
                 }
                 self.buf.extend_from_slice(available);
-                total += len;
                 self.reader.consume(len);
             }
 
+            let line = std::mem::take(&mut self.buf);
             // Skip blank lines gracefully per RFC 1459.
-            if self.buf == b"\r\n" || self.buf == b"\n" || self.buf.is_empty() {
+            if line == b"\r\n" || line == b"\n" || line.is_empty() {
                 continue;
             }
-            let msg = Message::parse_bytes_with_limit(&self.buf, self.max_frame_len)?;
+            let msg = Message::parse_bytes_with_limit(&line, self.max_frame_len)?;
             return Ok(Some(msg));
         }
     }

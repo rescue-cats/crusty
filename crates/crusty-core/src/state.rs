@@ -21,7 +21,7 @@ pub enum ConnectionPhase {
 }
 
 /// Identity & negotiation configuration for [`NetworkState`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IdentityConfig {
     pub nick: String,
     pub alt_nicks: Vec<String>,
@@ -31,6 +31,24 @@ pub struct IdentityConfig {
     pub sasl: Option<SaslConfig>,
     pub requested_caps: Option<Vec<String>>,
     pub ctcp: CtcpConfig,
+}
+
+impl std::fmt::Debug for IdentityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityConfig")
+            .field("nick", &self.nick)
+            .field("alt_nicks", &self.alt_nicks)
+            .field("username", &self.username)
+            .field("realname", &self.realname)
+            .field(
+                "server_password",
+                &self.server_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("sasl", &self.sasl)
+            .field("requested_caps", &self.requested_caps)
+            .field("ctcp", &self.ctcp)
+            .finish()
+    }
 }
 
 /// Default IRC realname (GECOS) advertised in `USER` / `WHOIS` when not overridden.
@@ -547,6 +565,12 @@ impl NetworkState {
                         tr.outbound.push(start_msg);
                         return Ok(());
                     }
+                } else if self.sasl.is_some() {
+                    return Err(AuthError::SaslFailed {
+                        numeric: 0,
+                        message: "SASL configured but server does not support or rejected the sasl capability".into(),
+                    }
+                    .into());
                 }
                 self.set_phase(ConnectionPhase::Registering, tr);
                 tr.outbound.push(self.cap.end_message());
