@@ -50,6 +50,15 @@ pub enum BufferKind {
     Query,
 }
 
+/// Which UI pane currently has keyboard focus (`Alt+Left` / `Alt+Right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedPane {
+    BufferTree,
+    #[default]
+    Chat,
+    Nicklist,
+}
+
 /// Single rendered line/message inside a buffer's scrollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMessage {
@@ -76,6 +85,7 @@ pub struct BufferState {
     pub has_highlight: bool,
     pub last_read_index: Option<usize>,
     pub scroll_offset: usize,
+    pub selected_nick_index: usize,
     pub history_exhausted: bool,
     pub loading_history: bool,
     /// Recently active nicks in this buffer (newest first) for tab completion.
@@ -97,6 +107,7 @@ impl BufferState {
             has_highlight: false,
             last_read_index: None,
             scroll_offset: 0,
+            selected_nick_index: 0,
             history_exhausted: false,
             loading_history: false,
             recent_nicks: VecDeque::new(),
@@ -161,6 +172,15 @@ impl BufferState {
                     .cmp(&b.nick.to_ascii_lowercase())
             })
         });
+        self.clamp_selected_nick();
+    }
+
+    pub fn clamp_selected_nick(&mut self) {
+        if self.members.is_empty() {
+            self.selected_nick_index = 0;
+        } else if self.selected_nick_index >= self.members.len() {
+            self.selected_nick_index = self.members.len() - 1;
+        }
     }
 
     pub fn mark_read(&mut self) {
@@ -205,7 +225,18 @@ pub struct NetworkView {
     pub collapsed: bool,
 }
 
-/// Editable input bar state with history navigation.
+/// Active Tab-completion cycle state so repeated `Tab` presses cycle through all matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabCompletionState {
+    pub prefix_start: usize,
+    pub candidates: Vec<String>,
+    pub index: usize,
+    pub suffix_after: String,
+    pub last_completed_text: String,
+    pub last_completed_cursor: usize,
+}
+
+/// Editable input bar state with history navigation and Tab-completion cycling.
 #[derive(Debug, Clone, Default)]
 pub struct InputState {
     pub text: String,
@@ -214,6 +245,7 @@ pub struct InputState {
     pub history: Vec<String>,
     pub history_pos: Option<usize>,
     pub draft_before_history: String,
+    pub tab_completion: Option<TabCompletionState>,
 }
 
 impl InputState {
@@ -221,6 +253,7 @@ impl InputState {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn backspace(&mut self) {
@@ -231,6 +264,7 @@ impl InputState {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn delete(&mut self) {
@@ -240,30 +274,36 @@ impl InputState {
         let next = self.next_char_boundary(self.cursor);
         self.text.drain(self.cursor..next);
         self.history_pos = None;
+        self.tab_completion = None;
     }
 
     pub fn move_left(&mut self) {
         if self.cursor > 0 {
             self.cursor = self.prev_char_boundary(self.cursor);
         }
+        self.tab_completion = None;
     }
 
     pub fn move_right(&mut self) {
         if self.cursor < self.text.len() {
             self.cursor = self.next_char_boundary(self.cursor);
         }
+        self.tab_completion = None;
     }
 
     pub fn move_home(&mut self) {
         self.cursor = 0;
+        self.tab_completion = None;
     }
 
     pub fn move_end(&mut self) {
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     pub fn kill_to_end(&mut self) {
         self.text.truncate(self.cursor);
+        self.tab_completion = None;
     }
 
     pub fn delete_word_back(&mut self) {
@@ -278,6 +318,7 @@ impl InputState {
             .unwrap_or(0);
         self.text.drain(word_start..self.cursor);
         self.cursor = word_start;
+        self.tab_completion = None;
     }
 
     pub fn take_submit(&mut self) -> Option<String> {
@@ -285,6 +326,7 @@ impl InputState {
         self.text.clear();
         self.cursor = 0;
         self.history_pos = None;
+        self.tab_completion = None;
         if line.is_empty() {
             return None;
         }
@@ -312,6 +354,7 @@ impl InputState {
         self.history_pos = Some(next_pos);
         self.text = self.history[next_pos].clone();
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     pub fn history_next(&mut self) {
@@ -327,6 +370,7 @@ impl InputState {
             self.text = self.history[next_pos].clone();
         }
         self.cursor = self.text.len();
+        self.tab_completion = None;
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
@@ -353,6 +397,8 @@ pub struct AppState {
     pub networks: BTreeMap<String, NetworkView>,
     pub buffers: BTreeMap<BufferId, BufferState>,
     pub active_buffer: Option<BufferId>,
+    pub focused_pane: FocusedPane,
+    pub pending_close: Option<BufferId>,
     pub input: InputState,
     pub status_notice: Option<String>,
     pub last_seq: u64,
@@ -368,6 +414,8 @@ impl AppState {
             networks: BTreeMap::new(),
             buffers: BTreeMap::new(),
             active_buffer: None,
+            focused_pane: FocusedPane::Chat,
+            pending_close: None,
             input: InputState::default(),
             status_notice: None,
             last_seq: 0,
@@ -465,6 +513,30 @@ impl AppState {
                 view.phase = phase;
                 if !nick.is_empty() {
                     view.nick = nick;
+                }
+                if phase == ConnectionPhaseDto::Disconnected {
+                    for (id, buf) in &mut self.buffers {
+                        if id.network == network {
+                            buf.members.clear();
+                            buf.selected_nick_index = 0;
+                        }
+                    }
+                    let server_id = BufferId::server(&network);
+                    let is_active = self.active_buffer.as_ref() == Some(&server_id);
+                    if let Some(buf) = self.buffers.get_mut(&server_id) {
+                        buf.push_message(
+                            DisplayMessage {
+                                id: None,
+                                ts_ms,
+                                sender: None,
+                                kind: "system".into(),
+                                text: format!("Disconnected from {network}"),
+                                is_highlight: false,
+                                is_echo: true,
+                            },
+                            is_active,
+                        );
+                    }
                 }
             }
             IpcEvent::ChannelJoined {
@@ -598,8 +670,24 @@ impl AppState {
                 channel,
                 modes,
             } => {
+                let id = BufferId::new(&network, &channel);
+                let is_active = self.active_buffer.as_ref() == Some(&id);
                 let buf = self.ensure_buffer(&network, &channel);
-                buf.modes = modes.join(" ");
+                apply_channel_mode_flags(&mut buf.modes, &modes);
+                if !modes.is_empty() {
+                    buf.push_message(
+                        DisplayMessage {
+                            id: None,
+                            ts_ms,
+                            sender: None,
+                            kind: "system".into(),
+                            text: format!("Mode {channel}: {}", modes.join(" ")),
+                            is_highlight: false,
+                            is_echo: false,
+                        },
+                        is_active,
+                    );
+                }
             }
             IpcEvent::ChannelNamesUpdated {
                 network,
@@ -785,6 +873,96 @@ impl AppState {
         if let Some(buf) = self.buffers.get_mut(&id) {
             buf.mark_read();
         }
+        self.normalize_focus();
+    }
+
+    /// Returns the ordered list of currently navigable panes (`BufferTree`, `Chat`, `Nicklist`).
+    #[must_use]
+    pub fn visible_panes(&self) -> Vec<FocusedPane> {
+        let mut panes = Vec::with_capacity(3);
+        if self.layout.show_buffer_tree {
+            panes.push(FocusedPane::BufferTree);
+        }
+        panes.push(FocusedPane::Chat);
+        if self.layout.show_nicklist
+            && self
+                .current_buffer()
+                .is_some_and(|b| b.kind == BufferKind::Channel)
+        {
+            panes.push(FocusedPane::Nicklist);
+        }
+        panes
+    }
+
+    /// Moves focus one pane to the left (`Alt+Left`).
+    pub fn focus_left(&mut self) {
+        let panes = self.visible_panes();
+        let idx = panes
+            .iter()
+            .position(|&p| p == self.focused_pane)
+            .unwrap_or_else(|| {
+                panes
+                    .iter()
+                    .position(|&p| p == FocusedPane::Chat)
+                    .unwrap_or(0)
+            });
+        if idx > 0 {
+            self.focused_pane = panes[idx - 1];
+        }
+    }
+
+    /// Moves focus one pane to the right (`Alt+Right`).
+    pub fn focus_right(&mut self) {
+        let panes = self.visible_panes();
+        let idx = panes
+            .iter()
+            .position(|&p| p == self.focused_pane)
+            .unwrap_or_else(|| {
+                panes
+                    .iter()
+                    .position(|&p| p == FocusedPane::Chat)
+                    .unwrap_or(0)
+            });
+        if idx + 1 < panes.len() {
+            self.focused_pane = panes[idx + 1];
+            if self.focused_pane == FocusedPane::Nicklist {
+                if let Some(buf) = self.current_buffer_mut() {
+                    buf.clamp_selected_nick();
+                }
+            }
+        }
+    }
+
+    /// Ensures `focused_pane` refers to a currently visible pane (falls back to `Chat`).
+    pub fn normalize_focus(&mut self) {
+        if !self.visible_panes().contains(&self.focused_pane) {
+            self.focused_pane = FocusedPane::Chat;
+        }
+    }
+
+    /// Moves nicklist selection up by one row in the active channel buffer.
+    pub fn nicklist_up(&mut self) {
+        if let Some(buf) = self.current_buffer_mut() {
+            buf.clamp_selected_nick();
+            buf.selected_nick_index = buf.selected_nick_index.saturating_sub(1);
+        }
+    }
+
+    /// Moves nicklist selection down by one row in the active channel buffer.
+    pub fn nicklist_down(&mut self) {
+        if let Some(buf) = self.current_buffer_mut() {
+            if !buf.members.is_empty() && buf.selected_nick_index + 1 < buf.members.len() {
+                buf.selected_nick_index += 1;
+            }
+        }
+    }
+
+    /// Returns `(network, nick)` for the currently highlighted member in the active channel.
+    #[must_use]
+    pub fn selected_nick(&self) -> Option<(String, String)> {
+        let buf = self.current_buffer()?;
+        let member = buf.members.get(buf.selected_nick_index)?;
+        Some((buf.id.network.clone(), member.nick.clone()))
     }
 
     pub fn push_local_system_message(&mut self, text: impl Into<String>) {
@@ -808,6 +986,44 @@ impl AppState {
     #[must_use]
     pub fn total_unread(&self) -> usize {
         self.buffers.values().map(|b| b.unread_count).sum()
+    }
+}
+
+fn apply_channel_mode_flags(current: &mut String, modes: &[String]) {
+    let Some(spec) = modes.first() else {
+        return;
+    };
+    let mut flags: std::collections::BTreeSet<char> = current
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    let mut adding = true;
+    for ch in spec.chars() {
+        match ch {
+            '+' => adding = true,
+            '-' => adding = false,
+            // Ignore member-prefix modes (q/a/o/h/v) and list/parameter modes (b/e/I/k/l)
+            // so nicks and masks never pollute the status bar channel mode flags.
+            'q' | 'a' | 'o' | 'h' | 'v' | 'b' | 'e' | 'I' | 'k' | 'l' => {}
+            m if m.is_ascii_alphabetic() => {
+                if adding {
+                    flags.insert(m);
+                } else {
+                    flags.remove(&m);
+                }
+            }
+            _ => {}
+        }
+    }
+    if flags.is_empty() {
+        current.clear();
+    } else {
+        let mut s = String::with_capacity(flags.len() + 1);
+        s.push('+');
+        for f in flags {
+            s.push(f);
+        }
+        *current = s;
     }
 }
 

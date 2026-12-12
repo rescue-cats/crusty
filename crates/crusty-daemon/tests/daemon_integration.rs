@@ -10,11 +10,11 @@ use crusty_core::{
 use crusty_daemon::{DaemonOptions, DaemonRuntime, StreamConnector, XdgPaths};
 use crusty_ipc::{
     connect_tls, connect_unix, error_code, methods, ChannelNamesParams, ChannelNamesResult,
-    DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
-    HistoryMarkReadParams, HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent,
-    IpcTlsClientConfig, IpcTlsVerifyMode, MessageSendParams, NetworkListResult, RpcRequest,
-    RpcResponse, SessionHelloParams, SessionHelloResult, SubscriptionFilter, WireFrame,
-    PROTOCOL_VERSION,
+    ConnectionPhaseDto, DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams,
+    HistoryFetchResult, HistoryMarkReadParams, HistorySearchParams, HistorySearchResult,
+    IpcConnection, IpcEvent, IpcTlsClientConfig, IpcTlsVerifyMode, MessageSendParams,
+    NetworkDisconnectParams, NetworkListResult, RpcRequest, RpcResponse, SessionHelloParams,
+    SessionHelloResult, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{split, AsyncRead, AsyncWrite, DuplexStream};
@@ -708,4 +708,153 @@ async fn ephemeral_daemon_auto_exits_after_last_client_disconnects() {
         .unwrap();
 
     assert!(!sock_path.exists());
+}
+
+#[tokio::test]
+async fn disconnect_sends_quit_closes_stream_and_blocks_sends() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let xdg = test_xdg(dir.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+
+    let cfg_path = xdg.default_config_path();
+    let sock_path = xdg.runtime_dir.join("disconnect.sock");
+
+    let config_toml = format!(
+        r##"
+[ipc]
+unix_socket = "{sock}"
+
+[storage]
+db_path = "{db}"
+
+[networks.mocknet]
+server = "mock.ircd"
+port = 6667
+tls = false
+nick = "crusty_user"
+auto_connect = true
+channels = ["#test"]
+"##,
+        sock = sock_path.display(),
+        db = xdg.data_dir.join("disconnect.db").display(),
+    );
+    std::fs::write(&cfg_path, config_toml).unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let server_stream = connector.register_stream("mocknet").await;
+
+    let ircd_task = tokio::spawn(async move {
+        let (r, w) = split(server_stream);
+        let mut reader = IrcFrameReader::new(r);
+        let mut writer = IrcFrameWriter::new(w);
+
+        drive_mock_ircd_handshake(&mut reader, &mut writer, "crusty_user").await;
+
+        let join_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(join_msg.command, "JOIN");
+        writer
+            .write_message(&":crusty_user!u@h JOIN #test".parse::<Message>().unwrap())
+            .await
+            .unwrap();
+
+        let names_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(names_msg.command, "NAMES");
+
+        // Expect QUIT with reason when client invokes network.disconnect
+        let quit_msg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for QUIT")
+            .unwrap()
+            .expect("expected QUIT before EOF");
+        assert_eq!(quit_msg.command, "QUIT");
+        assert_eq!(quit_msg.params.first().map(String::as_str), Some("bye"));
+
+        // Stream must close (EOF) right after QUIT
+        let eof = tokio::time::timeout(Duration::from_secs(3), reader.read_message())
+            .await
+            .expect("timeout waiting for stream close after QUIT")
+            .unwrap();
+        assert!(eof.is_none(), "expected EOF after QUIT, got {eof:?}");
+    });
+
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("disconnect.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg, connector)
+        .await
+        .unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let mut client = connect_unix(&sock_path).await.unwrap();
+    let hello = send_rpc(
+        &mut client,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "test-tui".into(),
+            token: None,
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(hello.error.is_none());
+
+    // Wait briefly for registration + JOIN
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Issue network.disconnect
+    let disc = send_rpc(
+        &mut client,
+        2,
+        methods::NETWORK_DISCONNECT,
+        &NetworkDisconnectParams {
+            network: "mocknet".into(),
+            reason: Some("bye".into()),
+        },
+    )
+    .await;
+    assert!(disc.error.is_none());
+
+    // Mock IRCd must have received QUIT and EOF
+    ircd_task.await.unwrap();
+
+    // Subsequent message.send must fail because the network is disconnected
+    let send_after = send_rpc(
+        &mut client,
+        3,
+        methods::MESSAGE_SEND,
+        &MessageSendParams {
+            network: "mocknet".into(),
+            target: "#test".into(),
+            text: "should fail".into(),
+        },
+    )
+    .await;
+    assert!(send_after.error.is_some());
+
+    // network.list must report Disconnected
+    let list_resp = send_rpc(
+        &mut client,
+        4,
+        methods::NETWORK_LIST,
+        &serde_json::json!({}),
+    )
+    .await;
+    let listed: NetworkListResult = serde_json::from_value(list_resp.result.unwrap()).unwrap();
+    assert_eq!(listed.networks[0].phase, ConnectionPhaseDto::Disconnected);
+
+    let _ = send_rpc(
+        &mut client,
+        5,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    daemon_task.await.unwrap();
 }

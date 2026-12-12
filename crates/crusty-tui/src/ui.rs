@@ -2,12 +2,12 @@ use crusty_ipc::ConnectionPhaseDto;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::format::parse_irc_text;
-use crate::state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage};
+use crate::state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane};
 use crate::theme::Theme;
 
 /// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md` & ADR-0001.
@@ -130,10 +130,15 @@ fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
         }
     }
 
+    let border_color = if state.focused_pane == FocusedPane::BufferTree {
+        theme.border_focused
+    } else {
+        theme.border
+    };
     let block = Block::default()
         .title(" Buffers ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border));
+        .border_style(Style::default().fg(border_color));
     let list = List::new(items).block(block);
     frame.render_widget(list, area);
 }
@@ -147,6 +152,12 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
     let topic_area = chunks[0];
     let msg_area = chunks[1];
 
+    let chat_border = if state.focused_pane == FocusedPane::Chat {
+        theme.border_focused
+    } else {
+        theme.border
+    };
+
     let Some(buf) = state.current_buffer() else {
         let empty = Paragraph::new("No active buffer. Waiting for crustyd...")
             .style(Style::default().fg(theme.system_fg))
@@ -154,7 +165,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
                 Block::default()
                     .title(" Crusty ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme.border_focused)),
+                    .border_style(Style::default().fg(chat_border)),
             );
         frame.render_widget(empty, area);
         return;
@@ -172,7 +183,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border_focused)),
+                .border_style(Style::default().fg(chat_border)),
         );
     frame.render_widget(topic_widget, topic_area);
 
@@ -190,7 +201,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border_focused)),
+                .border_style(Style::default().fg(chat_border)),
         );
     frame.render_widget(messages_widget, msg_area);
 }
@@ -285,12 +296,25 @@ fn render_nicklist(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &
         return;
     };
 
+    let focused = state.focused_pane == FocusedPane::Nicklist;
+    let selected_idx = if focused && !buf.members.is_empty() {
+        Some(buf.selected_nick_index.min(buf.members.len() - 1))
+    } else {
+        None
+    };
+
     let items: Vec<ListItem<'_>> = buf
         .members
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(i, m)| {
             let prefix = m.prefixes.first().copied().unwrap_or(' ');
-            let style = if m.away.is_some() {
+            let style = if selected_idx == Some(i) {
+                Style::default()
+                    .bg(theme.active_buffer_bg)
+                    .fg(theme.active_buffer_fg)
+                    .add_modifier(Modifier::BOLD)
+            } else if m.away.is_some() {
                 Style::default().fg(theme.away_fg)
             } else {
                 Style::default().fg(theme.nick_color(&m.nick))
@@ -302,13 +326,20 @@ fn render_nicklist(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &
         })
         .collect();
 
+    let border_color = if focused {
+        theme.border_focused
+    } else {
+        theme.border
+    };
     let title = format!(" Users ({}) ", buf.members.len());
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border));
+        .border_style(Style::default().fg(border_color));
     let list = List::new(items).block(block);
-    frame.render_widget(list, area);
+    let mut list_state = ListState::default();
+    list_state.select(selected_idx);
+    frame.render_stateful_widget(list, area, &mut list_state);
 }
 
 fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {

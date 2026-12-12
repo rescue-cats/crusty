@@ -9,6 +9,9 @@ use crate::config::KeybindingsConfig;
 pub enum Action {
     NextBuffer,
     PrevBuffer,
+    FocusLeft,
+    FocusRight,
+    FocusChat,
     ToggleBufferTree,
     ToggleNicklist,
     ScrollUp(usize),
@@ -32,6 +35,8 @@ pub enum Action {
     SubmitInput,
 
     MarkRead,
+    CloseBufferStart,
+    CloseBufferConfirm,
     Detach,
     Quit,
     RunCommand(String),
@@ -174,6 +179,9 @@ impl Keymap {
             ("ctrl+u", Action::ToggleNicklist),
             ("alt+down", Action::NextBuffer),
             ("alt+up", Action::PrevBuffer),
+            ("alt+left", Action::FocusLeft),
+            ("alt+right", Action::FocusRight),
+            ("esc", Action::FocusChat),
             ("ctrl+n", Action::NextBuffer),
             ("ctrl+p", Action::PrevBuffer),
             ("pageup", Action::ScrollUp(10)),
@@ -195,6 +203,8 @@ impl Keymap {
             ("enter", Action::SubmitInput),
             ("alt+enter", Action::InsertNewline),
             ("ctrl+l", Action::MarkRead),
+            ("ctrl+x", Action::CloseBufferStart),
+            ("ctrl+y", Action::CloseBufferConfirm),
         ];
         for (spec, act) in pairs {
             if let Some(combo) = KeyCombo::parse(spec) {
@@ -210,9 +220,10 @@ impl Keymap {
         let overrides = [
             ("alt+j", Action::NextBuffer),
             ("alt+k", Action::PrevBuffer),
+            ("alt+h", Action::FocusLeft),
+            ("alt+l", Action::FocusRight),
             ("ctrl+d", Action::ScrollDown(10)),
             ("ctrl+f", Action::ScrollDown(20)),
-            ("ctrl+y", Action::ScrollUp(10)),
         ];
         for (spec, act) in overrides {
             if let Some(combo) = KeyCombo::parse(spec) {
@@ -260,6 +271,9 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
     match trimmed.to_ascii_lowercase().as_str() {
         "next_buffer" => Some(Action::NextBuffer),
         "prev_buffer" => Some(Action::PrevBuffer),
+        "focus_left" => Some(Action::FocusLeft),
+        "focus_right" => Some(Action::FocusRight),
+        "focus_chat" => Some(Action::FocusChat),
         "toggle_buffer_tree" => Some(Action::ToggleBufferTree),
         "toggle_nicklist" => Some(Action::ToggleNicklist),
         "scroll_up" => Some(Action::ScrollUp(10)),
@@ -267,6 +281,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "scroll_to_bottom" => Some(Action::ScrollToBottom),
         "load_older_history" => Some(Action::LoadOlderHistory),
         "mark_read" => Some(Action::MarkRead),
+        "close_buffer_start" => Some(Action::CloseBufferStart),
+        "close_buffer_confirm" => Some(Action::CloseBufferConfirm),
         "detach" => Some(Action::Detach),
         "quit" => Some(Action::Quit),
         "tab_complete" => Some(Action::TabComplete),

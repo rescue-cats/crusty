@@ -10,7 +10,8 @@ use crusty_tui::app::handle_action;
 use crusty_tui::ctl::{run_ctl, CtlCommand};
 use crusty_tui::ui;
 use crusty_tui::{
-    Action, AppState, BufferId, CommandRegistry, DisplayMessage, IpcClient, LayoutConfig, Theme,
+    Action, AppState, BufferId, CommandRegistry, DisplayMessage, FocusedPane, IpcClient,
+    LayoutConfig, Theme,
 };
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -350,5 +351,105 @@ async fn ipc_client_mock_server_events_actions_and_ctl_round_trip() {
     .unwrap();
     assert!(hist_out.contains("[7] <bob> stored backlog"));
 
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn alt_left_right_focus_and_nicklist_enter_opens_query() {
+    let (client_conn, mut server_conn) = in_memory_pair(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        // 1. session.hello
+        let Some(WireFrame::Request(req)) = server_conn.read_frame().await.unwrap() else {
+            panic!("expected session.hello");
+        };
+        server_conn
+            .send_response(
+                RpcResponse::ok(
+                    req.id,
+                    &SessionHelloResult {
+                        server_version: "0.1.0".into(),
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        session_id: "sess-nav".into(),
+                        last_seq: 0,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Drain any sync RPCs (history.fetch / history.mark_read) triggered when opening the DM
+        while let Ok(Some(WireFrame::Request(r))) = server_conn.read_frame().await {
+            let payload = match r.method.as_str() {
+                methods::HISTORY_FETCH => serde_json::to_value(HistoryFetchResult {
+                    messages: Vec::new(),
+                })
+                .unwrap(),
+                _ => serde_json::json!({"ok": true}),
+            };
+            let _ = server_conn
+                .send_response(RpcResponse::ok(r.id, &payload).unwrap())
+                .await;
+        }
+    });
+
+    let (client, _, _event_rx) = IpcClient::from_connection(client_conn, "crusty-tui", None, None)
+        .await
+        .unwrap();
+    let registry = CommandRegistry::with_defaults();
+    let mut state = sample_state();
+
+    // Start in Chat on #rust with sorted members: @alice, +bob, charlie
+    assert_eq!(state.focused_pane, FocusedPane::Chat);
+
+    // Alt+Left -> BufferTree, Alt+Right -> Chat, Alt+Right -> Nicklist
+    handle_action(Action::FocusLeft, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::BufferTree);
+    handle_action(Action::FocusRight, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::Chat);
+    handle_action(Action::FocusRight, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::Nicklist);
+
+    // Down twice -> selects "charlie", Up once -> selects "bob"
+    handle_action(Action::HistoryNext, &mut state, &client, &registry).await;
+    handle_action(Action::HistoryNext, &mut state, &client, &registry).await;
+    assert_eq!(
+        state.selected_nick(),
+        Some(("libera".into(), "charlie".into()))
+    );
+    handle_action(Action::HistoryPrev, &mut state, &client, &registry).await;
+    assert_eq!(state.selected_nick(), Some(("libera".into(), "bob".into())));
+
+    // Enter on nicklist -> opens DM buffer with "bob" and returns focus to Chat
+    handle_action(Action::SubmitInput, &mut state, &client, &registry).await;
+    assert_eq!(state.active_buffer, Some(BufferId::new("libera", "bob")));
+    assert_eq!(state.focused_pane, FocusedPane::Chat);
+
+    // ChannelMode with user prefix (+o nick) must not overwrite status bar channel flags
+    state.apply_event(EventEnvelope {
+        seq: 10,
+        ts: "2026-12-11T21:00:00Z".into(),
+        event: IpcEvent::ChannelMode {
+            network: "libera".into(),
+            channel: "#rust".into(),
+            modes: vec!["+o".into(), "bob".into()],
+        },
+    });
+    assert_eq!(
+        state.buffers[&BufferId::new("libera", "#rust")].modes,
+        "+nt"
+    );
+
+    // Ctrl+X + Ctrl+Y in BufferTree closes the active DM locally (no RPC needed)
+    handle_action(Action::FocusLeft, &mut state, &client, &registry).await;
+    assert_eq!(state.focused_pane, FocusedPane::BufferTree);
+    handle_action(Action::CloseBufferStart, &mut state, &client, &registry).await;
+    assert_eq!(state.pending_close, Some(BufferId::new("libera", "bob")));
+    handle_action(Action::CloseBufferConfirm, &mut state, &client, &registry).await;
+    assert!(!state.buffers.contains_key(&BufferId::new("libera", "bob")));
+    assert_eq!(state.active_buffer, Some(BufferId::server("libera")));
+
+    drop(client);
     server_task.await.unwrap();
 }

@@ -20,7 +20,7 @@ pub use commands::{complete_input, CommandOutcome, CommandRegistry};
 pub use config::{LayoutConfig, ThemeConfig, TokenSource, TuiConfig, XdgTuiPaths};
 pub use ctl::CtlCommand;
 pub use error::TuiError;
-pub use state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage};
+pub use state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane};
 pub use theme::Theme;
 
 /// Returns TUI client metadata summary.
