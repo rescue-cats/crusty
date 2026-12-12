@@ -10,13 +10,13 @@ fn install_terminal_panic_hook() {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
             prev(info);
         }));
     });
 }
 
-use crossterm::event::{Event, EventStream};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -24,7 +24,7 @@ use crossterm::terminal::{
 use crusty_ipc::{
     methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
     ChannelPartParams, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
-    HistoryMarkReadParams, HistorySearchResult, IpcEvent, NetworkListResult,
+    HistoryMarkReadParams, HistorySearchResult, IpcEvent, MessageSendParams, NetworkListResult,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -71,7 +71,7 @@ pub async fn run_interactive(
     install_terminal_panic_hook();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let _restore = TerminalRestoreGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -96,7 +96,20 @@ pub async fn run_interactive(
                             handle_action_inner(action, &mut state, &client, &registry, Some(&history_tx)).await;
                         }
                     }
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Paste(pasted))) => {
+                        state.focused_pane = FocusedPane::Chat;
+                        for ch in pasted.chars() {
+                            if ch == '\r' {
+                                continue;
+                            }
+                            let mapped = if ch == '\n' { ' ' } else { ch };
+                            state.input.insert_char(mapped);
+                        }
+                    }
+                    Some(Ok(Event::Resize(w, _))) => {
+                        state.last_terminal_width.set(w);
+                        state.normalize_focus();
+                    }
                     Some(Err(_)) | None => break,
                     _ => {}
                 }
@@ -176,6 +189,17 @@ async fn handle_action_inner(
         }
         Action::PrevBuffer => {
             state.prev_buffer();
+            sync_active_buffer(client, state, history_tx).await;
+        }
+        Action::NextUnread => {
+            if state.next_unread_buffer() {
+                sync_active_buffer(client, state, history_tx).await;
+            } else {
+                state.set_transient_notice("No unread buffers", TRANSIENT_NOTICE_TTL);
+            }
+        }
+        Action::ToggleCollapseNetwork => {
+            state.toggle_collapse_active_network();
             sync_active_buffer(client, state, history_tx).await;
         }
         Action::FocusLeft => {
@@ -297,10 +321,21 @@ async fn handle_action_inner(
                 }
             }
             FocusedPane::BufferTree => {
-                state.focused_pane = FocusedPane::Chat;
+                if state
+                    .active_buffer
+                    .as_ref()
+                    .is_some_and(BufferId::is_server)
+                {
+                    state.toggle_collapse_active_network();
+                } else {
+                    state.focused_pane = FocusedPane::Chat;
+                }
             }
             FocusedPane::Chat => {
                 if let Some(line) = state.input.take_submit() {
+                    if let Some(buf) = state.current_buffer_mut() {
+                        buf.mark_read();
+                    }
                     execute_input_line(&line, state, client, registry, history_tx).await;
                 }
             }
@@ -309,6 +344,9 @@ async fn handle_action_inner(
             execute_input_line(&cmd, state, client, registry, history_tx).await;
         }
         Action::MarkRead => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.mark_read();
+            }
             mark_active_read(client, state).await;
         }
         Action::CloseBufferStart => {
@@ -390,10 +428,25 @@ async fn execute_input_line(
                 state.push_local_system_message(format!("Error: {e}"));
             }
         }
-        Ok(CommandOutcome::OpenQuery { network, target }) => {
+        Ok(CommandOutcome::OpenQuery {
+            network,
+            target,
+            initial_message,
+        }) => {
             state.ensure_buffer(&network, &target);
             state.select_buffer(BufferId::new(&network, &target));
             sync_active_buffer(client, state, history_tx).await;
+            if let Some(text) = initial_message {
+                if let Ok(params) = serde_json::to_value(MessageSendParams {
+                    network,
+                    target,
+                    text,
+                }) {
+                    if let Err(e) = client.call_raw(methods::MESSAGE_SEND, params).await {
+                        state.push_local_system_message(format!("Error: {e}"));
+                    }
+                }
+            }
         }
         Ok(CommandOutcome::ClearBuffer) => {
             if let Some(buf) = state.current_buffer_mut() {
@@ -699,7 +752,7 @@ async fn mark_active_read(client: &IpcClient, state: &mut AppState) {
     }
     let (last_ts, last_id) = match state.buffers.get_mut(&id) {
         Some(buf) => {
-            buf.mark_read();
+            buf.clear_unread_badges();
             let ts = buf.messages.last().map(|m| m.ts_ms).unwrap_or(0);
             let mid = buf.messages.iter().rev().find_map(|m| m.id);
             (ts, mid)
@@ -725,6 +778,6 @@ struct TerminalRestoreGuard;
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
     }
 }

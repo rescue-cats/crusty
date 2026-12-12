@@ -16,6 +16,10 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     if area.height < 4 || area.width < 10 {
         return;
     }
+    state.last_terminal_width.set(area.width);
+    if theme.bg != ratatui::style::Color::Reset {
+        frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+    }
 
     // Vertical split: main 3-pane area | 1-row status bar | 3-row input box
     let v_chunks = Layout::default()
@@ -71,11 +75,15 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
 fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
     let mut items = Vec::new();
+    let mut selected_row: Option<usize> = None;
 
     for (net_name, net) in &state.networks {
         let arrow = if net.collapsed { "▸" } else { "▾" };
         let server_id = BufferId::server(net_name);
         let is_active = state.active_buffer.as_ref() == Some(&server_id);
+        if is_active {
+            selected_row = Some(items.len());
+        }
         let style = if is_active {
             Style::default()
                 .bg(theme.active_buffer_bg)
@@ -95,6 +103,9 @@ fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
                     continue;
                 }
                 let is_cur = state.active_buffer.as_ref() == Some(id);
+                if is_cur {
+                    selected_row = Some(items.len());
+                }
                 let prefix = match buf.kind {
                     BufferKind::Query => "@",
                     BufferKind::Channel | BufferKind::Server => "",
@@ -140,7 +151,9 @@ fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
     let list = List::new(items).block(block);
-    frame.render_widget(list, area);
+    let mut list_state = ListState::default();
+    list_state.select(selected_row);
+    frame.render_stateful_widget(list, area, &mut list_state);
 }
 
 fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -208,7 +221,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
 
     let messages_widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .scroll((scroll_top as u16, 0))
+        .scroll((scroll_top.min(usize::from(u16::MAX)) as u16, 0))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -471,7 +484,17 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme:
 fn render_input_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
     let prompt = "> ";
     let line = format!("{prompt}{}", state.input.text);
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let before_cursor = &state.input.text[..state.input.cursor.min(state.input.text.len())];
+    let cursor_col = prompt.width() + before_cursor.width();
+    let h_scroll = if inner_width > 0 && cursor_col >= inner_width {
+        cursor_col + 1 - inner_width
+    } else {
+        0
+    };
+
     let input = Paragraph::new(line)
+        .scroll((0, h_scroll.min(usize::from(u16::MAX)) as u16))
         .style(Style::default().fg(theme.fg))
         .block(
             Block::default()
@@ -480,9 +503,8 @@ fn render_input_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
         );
     frame.render_widget(input, area);
 
-    // Position terminal cursor accurately using unicode display width.
-    let before_cursor = &state.input.text[..state.input.cursor.min(state.input.text.len())];
-    let cursor_x = area.x + 1 + prompt.width() as u16 + before_cursor.width() as u16;
+    // Position terminal cursor accurately accounting for horizontal scroll and unicode width.
+    let cursor_x = area.x + 1 + cursor_col.saturating_sub(h_scroll) as u16;
     let max_x = area.x + area.width.saturating_sub(2);
     frame.set_cursor_position(Position::new(cursor_x.min(max_x), area.y + 1));
 }
@@ -508,14 +530,18 @@ fn format_ts_ms(ts_ms: i64, fmt: &str, utc_offset: time::UtcOffset) -> String {
         return "--:--".into();
     };
     let local = dt.to_offset(utc_offset);
-    let h = local.hour();
-    let m = local.minute();
-    let s = local.second();
-    if fmt.contains("%S") {
-        format!("{h:02}:{m:02}:{s:02}")
-    } else {
-        format!("{h:02}:{m:02}")
-    }
+    let year = format!("{:04}", local.year());
+    let month = format!("{:02}", u8::from(local.month()));
+    let day = format!("{:02}", local.day());
+    let hour = format!("{:02}", local.hour());
+    let min = format!("{:02}", local.minute());
+    let sec = format!("{:02}", local.second());
+    fmt.replace("%Y", &year)
+        .replace("%m", &month)
+        .replace("%d", &day)
+        .replace("%H", &hour)
+        .replace("%M", &min)
+        .replace("%S", &sec)
 }
 
 #[cfg(test)]
@@ -531,5 +557,9 @@ mod tests {
         assert_eq!(format_ts_ms(ts_ms, "%H:%M", utc), "20:00");
         assert_eq!(format_ts_ms(ts_ms, "%H:%M", brt), "17:00");
         assert_eq!(format_ts_ms(ts_ms, "%H:%M:%S", brt), "17:00:00");
+        assert_eq!(
+            format_ts_ms(ts_ms, "[%Y-%m-%d %H:%M]", utc),
+            "[2026-12-11 20:00]"
+        );
     }
 }

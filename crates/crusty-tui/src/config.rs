@@ -67,9 +67,16 @@ impl XdgTuiPaths {
             .unwrap_or(&self.runtime_dir)
             .to_string_lossy();
 
-        raw.replace("$XDG_CONFIG_HOME", &xdg_config)
+        let expanded = raw
+            .replace("$XDG_CONFIG_HOME", &xdg_config)
             .replace("$XDG_RUNTIME_DIR", &xdg_runtime)
-            .replace("$HOME", &home)
+            .replace("$HOME", &home);
+
+        if let Some(rest) = expanded.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else {
+            expanded
+        }
     }
 }
 

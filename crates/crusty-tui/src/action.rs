@@ -9,6 +9,8 @@ use crate::config::KeybindingsConfig;
 pub enum Action {
     NextBuffer,
     PrevBuffer,
+    NextUnread,
+    ToggleCollapseNetwork,
     FocusLeft,
     FocusRight,
     FocusChat,
@@ -180,6 +182,7 @@ impl Keymap {
             ("ctrl+u", Action::ToggleNicklist),
             ("alt+down", Action::NextBuffer),
             ("alt+up", Action::PrevBuffer),
+            ("alt+a", Action::NextUnread),
             ("alt+left", Action::FocusLeft),
             ("alt+right", Action::FocusRight),
             ("esc", Action::FocusChat),
@@ -226,6 +229,10 @@ impl Keymap {
             ("alt+l", Action::FocusRight),
             ("ctrl+d", Action::ScrollDown(10)),
             ("ctrl+f", Action::ScrollDown(20)),
+            ("ctrl+u", Action::ScrollUp(10)),
+            ("ctrl+b", Action::ScrollUp(20)),
+            ("alt+b", Action::ToggleBufferTree),
+            ("alt+u", Action::ToggleNicklist),
         ];
         for (spec, act) in overrides {
             if let Some(combo) = KeyCombo::parse(spec) {
@@ -273,6 +280,8 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
     match trimmed.to_ascii_lowercase().as_str() {
         "next_buffer" => Some(Action::NextBuffer),
         "prev_buffer" => Some(Action::PrevBuffer),
+        "next_unread" => Some(Action::NextUnread),
+        "toggle_collapse_network" => Some(Action::ToggleCollapseNetwork),
         "focus_left" => Some(Action::FocusLeft),
         "focus_right" => Some(Action::FocusRight),
         "focus_chat" => Some(Action::FocusChat),
