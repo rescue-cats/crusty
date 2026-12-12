@@ -11,9 +11,9 @@ use crusty_ipc::{
     HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent, MessageActionParams,
     MessageCtcpParams, MessageNoticeParams, MessageRawParams, MessageSendParams, MessageSendResult,
     NetworkAddParams, NetworkConnectParams, NetworkDisconnectParams, NetworkListResult,
-    NetworkRemoveParams, NickAwayParams, NickChangeParams, NickWhoisParams, ReadMarkerDto,
-    RpcError, RpcRequest, RpcResponse, SessionHelloParams, SessionHelloResult, SessionPingResult,
-    SessionSubscribeParams, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
+    NetworkMotdParams, NetworkRemoveParams, NickAwayParams, NickChangeParams, NickWhoisParams,
+    ReadMarkerDto, RpcError, RpcRequest, RpcResponse, SessionHelloParams, SessionHelloResult,
+    SessionPingResult, SessionSubscribeParams, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
 };
 use crusty_storage::{
     HistoryCursor, MessageKind, ReadMarker, SearchFilter, StoredId, StoredMessage,
@@ -363,6 +363,19 @@ async fn dispatch_rpc_inner(
             let p: NetworkRemoveParams = parse_params(req.params)?;
             ctx.networks
                 .remove_network(&p.network)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({"ok": true}))
+        }
+        methods::NETWORK_MOTD => {
+            let p: NetworkMotdParams = parse_params(req.params)?;
+            let args = p.target.into_iter().collect();
+            ctx.networks
+                .send_message(
+                    &p.network,
+                    Message::new("MOTD", args),
+                    Priority::Interactive,
+                )
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             Ok(json!({"ok": true}))

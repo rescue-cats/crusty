@@ -426,6 +426,16 @@ async fn execute_input_line(
         Ok(CommandOutcome::Rpc { method, params }) => {
             if let Err(e) = client.call_raw(&method, params).await {
                 state.push_local_system_message(format!("Error: {e}"));
+            } else if method == methods::NETWORK_MOTD
+                && state
+                    .active_buffer
+                    .as_ref()
+                    .is_some_and(|id| !id.is_server())
+            {
+                state.set_transient_notice(
+                    "MOTD requested — see *server* buffer",
+                    TRANSIENT_NOTICE_TTL,
+                );
             }
         }
         Ok(CommandOutcome::OpenQuery {

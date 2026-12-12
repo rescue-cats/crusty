@@ -66,6 +66,7 @@ pub enum FocusedPane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMessage {
     pub id: Option<i64>,
+    pub msgid: Option<String>,
     pub ts_ms: i64,
     pub sender: Option<String>,
     pub kind: String,
@@ -123,6 +124,17 @@ impl BufferState {
     }
 
     pub fn push_message(&mut self, msg: DisplayMessage, is_active: bool) {
+        if let Some(ref mid) = msg.msgid {
+            if self
+                .messages
+                .iter()
+                .rev()
+                .take(64)
+                .any(|m| m.msgid.as_deref() == Some(mid.as_str()))
+            {
+                return;
+            }
+        }
         if let Some(ref nick) = msg.sender {
             self.record_recent_nick(nick);
         }
@@ -156,25 +168,37 @@ impl BufferState {
         }
         let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
         for r in rows {
+            let formatted_text = format_history_row(&self.display_name, &r);
             if let Some(existing) = self.messages.iter_mut().find(|m| {
                 m.id == Some(r.id)
+                    || (r.msgid.is_some() && m.msgid == r.msgid)
                     || (m.id.is_none()
                         && m.sender == r.sender_nick
                         && m.kind == r.kind
-                        && m.text == r.body
-                        && (m.ts_ms - r.ts_ms).abs() <= 5_000)
+                        && m.text == formatted_text
+                        && (m.ts_ms - r.ts_ms).abs() <= 60_000)
             }) {
                 if existing.id.is_none() {
                     existing.id = Some(r.id);
                 }
+                if existing.msgid.is_none() {
+                    existing.msgid = r.msgid;
+                }
+                continue;
+            }
+            if incoming
+                .iter()
+                .any(|m| m.id == Some(r.id) || (r.msgid.is_some() && m.msgid == r.msgid))
+            {
                 continue;
             }
             incoming.push(DisplayMessage {
                 id: Some(r.id),
+                msgid: r.msgid,
                 ts_ms: r.ts_ms,
                 sender: r.sender_nick,
                 kind: r.kind,
-                text: r.body,
+                text: formatted_text,
                 is_highlight: r.is_highlight,
                 is_echo: false,
             });
@@ -575,6 +599,7 @@ impl AppState {
                         buf.push_message(
                             DisplayMessage {
                                 id: None,
+                                msgid: None,
                                 ts_ms,
                                 sender: None,
                                 kind: "system".into(),
@@ -612,6 +637,7 @@ impl AppState {
                 buf.push_message(
                     DisplayMessage {
                         id: None,
+                        msgid: None,
                         ts_ms,
                         sender: Some(nick.clone()),
                         kind: "join".into(),
@@ -650,6 +676,7 @@ impl AppState {
                     buf.push_message(
                         DisplayMessage {
                             id: None,
+                            msgid: None,
                             ts_ms,
                             sender: Some(nick.clone()),
                             kind: "part".into(),
@@ -677,6 +704,7 @@ impl AppState {
                     buf.push_message(
                         DisplayMessage {
                             id: None,
+                            msgid: None,
                             ts_ms,
                             sender: by.clone(),
                             kind: "kick".into(),
@@ -705,6 +733,7 @@ impl AppState {
                 buf.push_message(
                     DisplayMessage {
                         id: None,
+                        msgid: None,
                         ts_ms,
                         sender: set_by,
                         kind: "topic".into(),
@@ -728,6 +757,7 @@ impl AppState {
                     buf.push_message(
                         DisplayMessage {
                             id: None,
+                            msgid: None,
                             ts_ms,
                             sender: None,
                             kind: "system".into(),
@@ -754,6 +784,7 @@ impl AppState {
                 sender,
                 kind,
                 text,
+                msgid,
                 server_time,
                 is_highlight,
                 is_echo,
@@ -769,6 +800,7 @@ impl AppState {
                 buf.push_message(
                     DisplayMessage {
                         id: None,
+                        msgid,
                         ts_ms: msg_ts,
                         sender,
                         kind,
@@ -800,6 +832,7 @@ impl AppState {
                         buf.push_message(
                             DisplayMessage {
                                 id: None,
+                                msgid: None,
                                 ts_ms,
                                 sender: None,
                                 kind: "system".into(),
@@ -847,6 +880,7 @@ impl AppState {
                             buf.push_message(
                                 DisplayMessage {
                                     id: None,
+                                    msgid: None,
                                     ts_ms,
                                     sender: Some(nick.clone()),
                                     kind: "quit".into(),
@@ -940,6 +974,7 @@ impl AppState {
                     buf.push_message(
                         DisplayMessage {
                             id: None,
+                            msgid: None,
                             ts_ms,
                             sender: None,
                             kind: "system".into(),
@@ -1202,6 +1237,7 @@ impl AppState {
         let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         let msg = DisplayMessage {
             id: None,
+            msgid: None,
             ts_ms: now_ms,
             sender: None,
             kind: "system".into(),
@@ -1258,6 +1294,46 @@ fn apply_channel_mode_flags(current: &mut String, modes: &[String]) {
             s.push(f);
         }
         *current = s;
+    }
+}
+
+fn format_history_row(channel_display: &str, row: &HistoryMessageDto) -> String {
+    match row.kind.as_str() {
+        "topic" => {
+            if row.body.starts_with("Topic: ") {
+                row.body.clone()
+            } else if row.body.is_empty() {
+                "Topic: (cleared)".into()
+            } else {
+                format!("Topic: {}", row.body)
+            }
+        }
+        "part" => {
+            if row.body.contains(" left ") {
+                row.body.clone()
+            } else {
+                let nick = row.sender_nick.as_deref().unwrap_or("someone");
+                let suffix = if row.body.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", row.body)
+                };
+                format!("{nick} left {channel_display}{suffix}")
+            }
+        }
+        "kick" => {
+            if row.body.contains(" was kicked by ") {
+                row.body.clone()
+            } else if let Some((kicked, reason)) = row.body.split_once(": ") {
+                format!(
+                    "{kicked} was kicked by {} ({reason})",
+                    row.sender_nick.as_deref().unwrap_or("server")
+                )
+            } else {
+                row.body.clone()
+            }
+        }
+        _ => row.body.clone(),
     }
 }
 

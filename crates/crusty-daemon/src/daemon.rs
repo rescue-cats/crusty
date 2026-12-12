@@ -96,14 +96,25 @@ impl DaemonRuntime {
 
         let pid_lock = PidLock::acquire(pid_path, socket_path.clone())?;
 
-        // Open SQLite storage backend
-        let db_path = config
-            .storage
-            .db_path
-            .as_deref()
-            .map(|p| xdg.expand_path(p))
-            .unwrap_or_else(|| xdg.default_db_path());
-        let sqlite = SqliteStorage::open(&db_path).map_err(DaemonError::Storage)?;
+        // Open SQLite storage backend (per-network `<db_dir>/<network>.db` by default).
+        let sqlite = if let Some(ref raw_dir) = config.storage.db_dir {
+            let dir = xdg.expand_path(raw_dir);
+            SqliteStorage::open_dir(&dir).map_err(DaemonError::Storage)?
+        } else if let Some(ref raw_path) = config.storage.db_path {
+            let path = xdg.expand_path(raw_path);
+            let is_single_file = matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("db" | "sqlite" | "sqlite3")
+            );
+            if is_single_file {
+                SqliteStorage::open(&path).map_err(DaemonError::Storage)?
+            } else {
+                SqliteStorage::open_dir(&path).map_err(DaemonError::Storage)?
+            }
+        } else {
+            let dir = xdg.default_db_dir();
+            SqliteStorage::open_dir(&dir).map_err(DaemonError::Storage)?
+        };
         let initial_sinks = build_log_sinks(&config.logging, &xdg)?;
         let retention = Some(RetentionPolicy {
             max_age_days: config.storage.max_age_days,
