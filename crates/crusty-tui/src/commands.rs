@@ -26,6 +26,8 @@ pub enum CommandOutcome {
     Quit,
     /// Execute a history search and render results in the active buffer.
     Search(HistorySearchParams),
+    /// Load older history messages for the active buffer (`/history [count]`).
+    LoadHistory(Option<usize>),
     /// Show help for all commands or a single command (`/help [command]`).
     Help(Option<String>),
 }
@@ -93,6 +95,11 @@ impl CommandRegistry {
                 "disconnect",
                 "/disconnect [network] [reason]",
                 "Disconnect a network",
+            ),
+            (
+                "history",
+                "/history [count]",
+                "Load older message history for the active buffer",
             ),
             (
                 "search",
@@ -431,6 +438,23 @@ impl CommandRegistry {
                     NetworkDisconnectParams { network, reason },
                 )
             }
+            "history" => {
+                let count = if rest.is_empty() {
+                    None
+                } else {
+                    let token = rest.split_whitespace().next().unwrap_or("");
+                    let n: usize = token.parse().map_err(|_| {
+                        TuiError::Command("usage: /history [count] (1..=1000)".into())
+                    })?;
+                    if n == 0 || n > 1000 {
+                        return Err(TuiError::Command(
+                            "usage: /history [count] (1..=1000)".into(),
+                        ));
+                    }
+                    Some(n)
+                };
+                Ok(CommandOutcome::LoadHistory(count))
+            }
             "search" => {
                 if rest.is_empty() {
                     return Err(TuiError::Command("usage: /search <query>".into()));
@@ -724,6 +748,18 @@ mod tests {
             reg.parse_input("/quit", &state).unwrap(),
             CommandOutcome::Quit
         );
+
+        // /history [count]
+        assert_eq!(
+            reg.parse_input("/history", &state).unwrap(),
+            CommandOutcome::LoadHistory(None)
+        );
+        assert_eq!(
+            reg.parse_input("/history 100", &state).unwrap(),
+            CommandOutcome::LoadHistory(Some(100))
+        );
+        assert!(reg.parse_input("/history 0", &state).is_err());
+        assert!(reg.parse_input("/history nope", &state).is_err());
 
         // Tab complete slash command
         let (txt, _) = complete_input("/jo", 3, &state, &reg).unwrap();

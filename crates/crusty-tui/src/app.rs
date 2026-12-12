@@ -25,8 +25,6 @@ use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
 
-const HISTORY_PAGE_SIZE: usize = 50;
-
 /// Runs the interactive `ratatui` + `crossterm` TUI loop against a connected [`IpcClient`].
 pub async fn run_interactive(
     client: IpcClient,
@@ -79,6 +77,9 @@ pub async fn run_interactive(
                 match maybe_ipc {
                     Some(env) => {
                         state.apply_event(env);
+                        if active_buffer_needs_history(&state) {
+                            sync_active_buffer(&client, &mut state).await;
+                        }
                     }
                     None => {
                         state.status_notice = Some("Disconnected from crustyd".into());
@@ -144,7 +145,8 @@ pub async fn handle_action(
                 false
             };
             if should_fetch {
-                load_older_history(client, state).await;
+                let limit = state.layout.history_page_size.max(1);
+                load_older_history(client, state, limit, false).await;
             }
         }
         Action::ScrollDown(n) => {
@@ -158,7 +160,8 @@ pub async fn handle_action(
             }
         }
         Action::LoadOlderHistory => {
-            load_older_history(client, state).await;
+            let limit = state.layout.history_page_size.max(1);
+            load_older_history(client, state, limit, true).await;
         }
         Action::InsertChar(c) => {
             state.focused_pane = FocusedPane::Chat;
@@ -317,6 +320,7 @@ async fn execute_input_line(
             if let Some(buf) = state.current_buffer_mut() {
                 buf.messages.clear();
                 buf.scroll_offset = 0;
+                buf.history_exhausted = false;
             }
         }
         Ok(CommandOutcome::Detach) => {
@@ -355,6 +359,10 @@ async fn execute_input_line(
                 }
                 Err(e) => state.push_local_system_message(format!("Search error: {e}")),
             }
+        }
+        Ok(CommandOutcome::LoadHistory(count)) => {
+            let limit = count.unwrap_or_else(|| state.layout.history_page_size.max(1));
+            load_older_history(client, state, limit, true).await;
         }
         Ok(CommandOutcome::Help(topic)) => match topic {
             Some(cmd) => {
@@ -399,6 +407,19 @@ async fn bootstrap_state(client: &IpcClient, state: &mut AppState) {
     sync_active_buffer(client, state).await;
 }
 
+fn active_buffer_needs_history(state: &AppState) -> bool {
+    let Some(id) = state.active_buffer.as_ref() else {
+        return false;
+    };
+    if id.is_server() {
+        return false;
+    }
+    state
+        .buffers
+        .get(id)
+        .is_some_and(|b| !b.history_loaded && !b.history_exhausted && !b.loading_history)
+}
+
 async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
     let Some(id) = state.active_buffer.clone() else {
         return;
@@ -423,12 +444,16 @@ async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
         }
     }
 
-    // Fetch initial history page if buffer has no messages yet
+    // Fetch initial history page once when opening/reopening a buffer
     let needs_history = state
         .buffers
         .get(&id)
-        .is_some_and(|b| b.messages.is_empty() && !b.history_exhausted);
+        .is_some_and(|b| !b.history_loaded && !b.history_exhausted && !b.loading_history);
     if needs_history {
+        let limit = state.layout.history_page_size.max(1);
+        if let Some(buf) = state.buffers.get_mut(&id) {
+            buf.loading_history = true;
+        }
         if let Ok(hist) = client
             .call::<_, HistoryFetchResult>(
                 methods::HISTORY_FETCH,
@@ -439,31 +464,48 @@ async fn sync_active_buffer(client: &IpcClient, state: &mut AppState) {
                     after_id: None,
                     before_ts_ms: None,
                     after_ts_ms: None,
-                    limit: HISTORY_PAGE_SIZE,
+                    limit,
                 },
             )
             .await
         {
             if let Some(buf) = state.buffers.get_mut(&id) {
-                buf.prepend_history(hist.messages);
+                buf.prepend_history(hist.messages, limit);
             }
+        } else if let Some(buf) = state.buffers.get_mut(&id) {
+            buf.loading_history = false;
         }
     }
 
     mark_active_read(client, state).await;
 }
 
-async fn load_older_history(client: &IpcClient, state: &mut AppState) {
+async fn load_older_history(client: &IpcClient, state: &mut AppState, limit: usize, verbose: bool) {
     let Some(id) = state.active_buffer.clone() else {
         return;
     };
     if id.is_server() {
+        if verbose {
+            state.push_local_system_message("History is only available in channel and DM buffers.");
+        }
         return;
     }
-    let before_id = match state.buffers.get_mut(&id) {
+    let (before_id, before_ts_ms) = match state.buffers.get_mut(&id) {
         Some(buf) => {
+            if buf.history_exhausted {
+                if verbose {
+                    state.status_notice = Some("Beginning of history reached".into());
+                }
+                return;
+            }
             buf.loading_history = true;
-            buf.messages.iter().find_map(|m| m.id)
+            let bid = buf.messages.iter().find_map(|m| m.id);
+            let bts = if bid.is_none() {
+                buf.messages.first().map(|m| m.ts_ms)
+            } else {
+                None
+            };
+            (bid, bts)
         }
         None => return,
     };
@@ -476,15 +518,28 @@ async fn load_older_history(client: &IpcClient, state: &mut AppState) {
                 target: id.target.clone(),
                 before_id,
                 after_id: None,
-                before_ts_ms: None,
+                before_ts_ms,
                 after_ts_ms: None,
-                limit: HISTORY_PAGE_SIZE,
+                limit,
             },
         )
         .await
     {
+        let fetched = hist.messages.len();
+        let exhausted = fetched < limit;
         if let Some(buf) = state.buffers.get_mut(&id) {
-            buf.prepend_history(hist.messages);
+            buf.prepend_history(hist.messages, limit);
+        }
+        if verbose {
+            if fetched == 0 {
+                state.status_notice = Some("Beginning of history reached".into());
+            } else if exhausted {
+                state.status_notice = Some(format!(
+                    "Loaded {fetched} older message(s) (beginning of history)"
+                ));
+            } else {
+                state.status_notice = Some(format!("Loaded {fetched} older message(s)"));
+            }
         }
     } else if let Some(buf) = state.buffers.get_mut(&id) {
         buf.loading_history = false;

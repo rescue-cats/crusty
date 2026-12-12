@@ -193,6 +193,7 @@ pub struct LayoutConfig {
     pub nicklist_width: u16,
     pub nicklist_min_width: u16,
     pub timestamp_format: String,
+    pub history_page_size: usize,
 }
 
 impl Default for LayoutConfig {
@@ -204,6 +205,7 @@ impl Default for LayoutConfig {
             nicklist_width: 20,
             nicklist_min_width: 100,
             timestamp_format: "%H:%M".into(),
+            history_page_size: 50,
         }
     }
 }
