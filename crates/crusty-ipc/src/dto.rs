@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Current `crusty-ipc` protocol version (`MAJOR.MINOR`).
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = "1.1";
 
 /// Returns `true` if `client_version` and `server_version` share the same MAJOR version.
 #[must_use]
@@ -43,6 +43,8 @@ pub mod methods {
     pub const CHANNEL_TOPIC: &str = "channel.topic";
     pub const CHANNEL_NAMES: &str = "channel.names";
     pub const CHANNEL_MODE: &str = "channel.mode";
+    pub const CHANNEL_KICK: &str = "channel.kick";
+    pub const CHANNEL_INVITE: &str = "channel.invite";
 
     // message.*
     pub const MESSAGE_SEND: &str = "message.send";
@@ -69,6 +71,10 @@ pub mod methods {
 // Session DTOs
 // -----------------------------------------------------------------------------
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionFilter {
     /// If `Some`, only deliver events belonging to these network names (plus global events).
@@ -77,6 +83,12 @@ pub struct SubscriptionFilter {
     /// If `Some`, only deliver events whose `kind` string is in this list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_kinds: Option<Vec<String>>,
+    /// If `Some`, only deliver target-scoped events matching one of these targets (ASCII case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<String>>,
+    /// If `true`, suppress `message.received` events where `is_echo == true`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_echo: bool,
 }
 
 impl SubscriptionFilter {
@@ -94,6 +106,16 @@ impl SubscriptionFilter {
                     return false;
                 }
             }
+        }
+        if let Some(ref targets) = self.targets {
+            if let Some(ev_target) = event.target() {
+                if !targets.iter().any(|t| t.eq_ignore_ascii_case(ev_target)) {
+                    return false;
+                }
+            }
+        }
+        if self.ignore_echo && matches!(event, IpcEvent::MessageReceived { is_echo: true, .. }) {
+            return false;
         }
         true
     }
@@ -305,6 +327,22 @@ pub struct ChannelModeParams {
     pub modes: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelKickParams {
+    pub network: String,
+    pub channel: String,
+    pub nick: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInviteParams {
+    pub network: String,
+    pub channel: String,
+    pub nick: String,
+}
+
 // -----------------------------------------------------------------------------
 // Message DTOs
 // -----------------------------------------------------------------------------
@@ -478,6 +516,10 @@ pub enum IpcEvent {
         network: String,
         channel: String,
         nick: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_mask: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         is_self: bool,
     },
     #[serde(rename = "channel.parted")]
@@ -485,6 +527,10 @@ pub enum IpcEvent {
         network: String,
         channel: String,
         nick: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_mask: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         is_self: bool,
@@ -496,6 +542,10 @@ pub enum IpcEvent {
         nick: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_mask: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         is_self: bool,
@@ -527,6 +577,10 @@ pub enum IpcEvent {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_mask: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         kind: String,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,6 +682,28 @@ impl IpcEvent {
             Self::StreamLagged { .. } => None,
         }
     }
+
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::ChannelJoined { channel, .. }
+            | Self::ChannelParted { channel, .. }
+            | Self::ChannelKicked { channel, .. }
+            | Self::ChannelTopic { channel, .. }
+            | Self::ChannelMode { channel, .. }
+            | Self::ChannelNamesUpdated { channel, .. } => Some(channel),
+            Self::MessageReceived { target, .. } | Self::ReadMarkerUpdated { target, .. } => {
+                Some(target)
+            }
+            Self::ServerReply { target, .. } => target.as_deref(),
+            Self::NetworkStateChanged { .. }
+            | Self::UserNick { .. }
+            | Self::UserQuit { .. }
+            | Self::UserAway { .. }
+            | Self::UserAccount { .. }
+            | Self::StreamLagged { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -644,6 +720,8 @@ mod tests {
             network: "libera".into(),
             target: "#rust".into(),
             sender: Some("alice".into()),
+            sender_mask: Some("alice!u@host".into()),
+            account: Some("alice_acct".into()),
             kind: "privmsg".into(),
             text: "hi".into(),
             msgid: Some("m1".into()),
@@ -660,18 +738,44 @@ mod tests {
         };
         let json = serde_json::to_string(&env).unwrap();
         assert!(json.contains(r#""kind":"message.received""#));
+        assert!(json.contains(r#""sender_mask":"alice!u@host""#));
+        assert!(json.contains(r#""account":"alice_acct""#));
         let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, env);
 
         let filter = SubscriptionFilter {
             networks: Some(vec!["libera".into()]),
             event_kinds: Some(vec!["message.received".into()]),
+            targets: Some(vec!["#RUST".into()]),
+            ignore_echo: true,
         };
         assert!(filter.matches(&ev));
 
+        let echo_ev = IpcEvent::MessageReceived {
+            network: "libera".into(),
+            target: "#rust".into(),
+            sender: Some("alice".into()),
+            sender_mask: Some("alice!u@host".into()),
+            account: Some("alice_acct".into()),
+            kind: "privmsg".into(),
+            text: "hi".into(),
+            msgid: Some("m2".into()),
+            server_time: None,
+            tags: BTreeMap::new(),
+            is_highlight: false,
+            is_echo: true,
+        };
+        assert!(!filter.matches(&echo_ev));
+
+        let other_target_filter = SubscriptionFilter {
+            targets: Some(vec!["#other".into()]),
+            ..SubscriptionFilter::default()
+        };
+        assert!(!other_target_filter.matches(&ev));
+
         let other_filter = SubscriptionFilter {
             networks: Some(vec!["oftc".into()]),
-            event_kinds: None,
+            ..SubscriptionFilter::default()
         };
         assert!(!other_filter.matches(&ev));
     }

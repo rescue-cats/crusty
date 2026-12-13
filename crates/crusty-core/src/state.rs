@@ -145,11 +145,15 @@ pub enum CoreEvent {
     ChannelJoined {
         channel: String,
         nick: String,
+        sender_mask: Option<String>,
+        account: Option<String>,
         is_self: bool,
     },
     ChannelParted {
         channel: String,
         nick: String,
+        sender_mask: Option<String>,
+        account: Option<String>,
         reason: Option<String>,
         is_self: bool,
     },
@@ -157,6 +161,8 @@ pub enum CoreEvent {
         channel: String,
         nick: String,
         by: Option<String>,
+        sender_mask: Option<String>,
+        account: Option<String>,
         reason: Option<String>,
         is_self: bool,
     },
@@ -761,6 +767,7 @@ impl NetworkState {
             .or_else(|| msg.tags.get("account").map(ToString::to_string));
         let realname = msg.params.get(2).cloned();
 
+        let sender_mask = msg.prefix.as_ref().map(ToString::to_string);
         let ch = self
             .channels
             .entry(chan_key)
@@ -770,7 +777,7 @@ impl NetworkState {
             MemberState {
                 nick: nick.to_string(),
                 prefixes: Vec::new(),
-                account,
+                account: account.clone(),
                 away: None,
                 realname,
                 user,
@@ -781,6 +788,8 @@ impl NetworkState {
         tr.events.push(CoreEvent::ChannelJoined {
             channel: channel.to_string(),
             nick: nick.to_string(),
+            sender_mask,
+            account,
             is_self,
         });
     }
@@ -795,9 +804,20 @@ impl NetworkState {
         let Some(nick) = msg.prefix.as_ref().and_then(Prefix::nick) else {
             return;
         };
+        let sender_mask = msg.prefix.as_ref().map(ToString::to_string);
         let is_self = self.isupport.casemapping.eq(nick, &self.current_nick);
         let chan_key = self.isupport.casemapping.fold(channel);
         let nick_key = self.isupport.casemapping.fold(nick);
+        let known_account = self
+            .channels
+            .get(&chan_key)
+            .and_then(|ch| ch.members.get(&nick_key))
+            .and_then(|m| m.account.clone());
+        let account = msg
+            .tags
+            .get("account")
+            .map(ToString::to_string)
+            .or(known_account);
 
         if is_self {
             self.channels.remove(&chan_key);
@@ -808,6 +828,8 @@ impl NetworkState {
         tr.events.push(CoreEvent::ChannelParted {
             channel: channel.to_string(),
             nick: nick.to_string(),
+            sender_mask,
+            account,
             reason,
             is_self,
         });
@@ -821,6 +843,8 @@ impl NetworkState {
         reason: Option<String>,
         tr: &mut StateTransition,
     ) {
+        let sender_mask = msg.prefix.as_ref().map(ToString::to_string);
+        let account = msg.tags.get("account").map(ToString::to_string);
         let is_self = self
             .isupport
             .casemapping
@@ -842,6 +866,8 @@ impl NetworkState {
                 .as_ref()
                 .and_then(Prefix::nick)
                 .map(ToString::to_string),
+            sender_mask,
+            account,
             reason,
             is_self,
         });

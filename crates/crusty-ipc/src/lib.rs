@@ -11,16 +11,17 @@ pub mod transport;
 
 pub use codec::{NdjsonReader, NdjsonWriter, DEFAULT_MAX_FRAME_LEN};
 pub use dto::{
-    is_protocol_compatible, methods, ChannelJoinParams, ChannelListParams, ChannelListResult,
-    ChannelMemberDto, ChannelModeParams, ChannelNamesParams, ChannelNamesResult, ChannelPartParams,
-    ChannelSummary, ChannelTopicParams, ConnectionPhaseDto, DaemonReloadResult, DaemonStatusResult,
-    EventEnvelope, HistoryFetchParams, HistoryFetchResult, HistoryMarkReadParams,
-    HistoryMessageDto, HistorySearchParams, HistorySearchResult, IpcEvent, MessageActionParams,
-    MessageCtcpParams, MessageNoticeParams, MessageRawParams, MessageSendParams, MessageSendResult,
-    NetworkAddParams, NetworkConnectParams, NetworkDisconnectParams, NetworkListResult,
-    NetworkMotdParams, NetworkRemoveParams, NetworkSummary, NickAwayParams, NickChangeParams,
-    NickWhoisParams, ReadMarkerDto, SessionHelloParams, SessionHelloResult, SessionPingResult,
-    SessionSubscribeParams, SubscriptionFilter, PROTOCOL_VERSION,
+    is_protocol_compatible, methods, ChannelInviteParams, ChannelJoinParams, ChannelKickParams,
+    ChannelListParams, ChannelListResult, ChannelMemberDto, ChannelModeParams, ChannelNamesParams,
+    ChannelNamesResult, ChannelPartParams, ChannelSummary, ChannelTopicParams, ConnectionPhaseDto,
+    DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
+    HistoryMarkReadParams, HistoryMessageDto, HistorySearchParams, HistorySearchResult, IpcEvent,
+    MessageActionParams, MessageCtcpParams, MessageNoticeParams, MessageRawParams,
+    MessageSendParams, MessageSendResult, NetworkAddParams, NetworkConnectParams,
+    NetworkDisconnectParams, NetworkListResult, NetworkMotdParams, NetworkRemoveParams,
+    NetworkSummary, NickAwayParams, NickChangeParams, NickWhoisParams, ReadMarkerDto,
+    SessionHelloParams, SessionHelloResult, SessionPingResult, SessionSubscribeParams,
+    SubscriptionFilter, PROTOCOL_VERSION,
 };
 pub use error::{error_code, IpcError, RpcError};
 pub use rpc::{RequestId, RpcNotification, RpcRequest, RpcResponse, WireFrame, JSONRPC_VERSION};

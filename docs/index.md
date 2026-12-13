@@ -23,6 +23,7 @@ Load only the documents whose `scope` matches your current task. Check frontmatt
 | `storage` | [storage.md](storage.md) | `crusty-storage` | `architecture` | SQLite + FTS5 schema, `StorageBackend` trait, pluggable flat-file `LogSink` (text/JSONL). |
 | `tui` | [tui.md](tui.md) | `crusty-tui` | `architecture`, `ipc-protocol`, `config` | `ratatui` + `crossterm` 3-pane UI, commands, keybindings, themes, standalone auto-spawn. |
 | `config` | [config.md](config.md) | `crusty-daemon`, `crusty-tui` | `architecture` | XDG layout, `daemon.toml` & `tui.toml` schemas, secret providers, CLI flags. |
+| `bots` | [bots.md](bots.md) | `crusty-ipc`, `crusty-daemon`, `sdk-python` | `architecture`, `ipc-protocol`, `config`, `adr-0002` | IPC-first bot hosting, scoped `[[ipc.clients]]` roles, and zero-dep Python 3 SDK (`sdk/python/`). |
 | `testing` | [testing.md](testing.md) | `all`, `workspace` | `architecture`, `protocol-irc`, `ipc-protocol`, `bouncer`, `tui` | Layered test pyramid, mock IRCd, `insta` TUI snapshots, Dockerized Ergo E2E, strict CI gates. |
 | `versioning` | [versioning.md](versioning.md) | `all`, `workspace` | `architecture`, `ipc-protocol`, `storage`, `testing` | Trunk-based Git flow, Conventional Commits, unified SemVer, IPC/DB compatibility, tag-driven releases. |
 | `roadmap` | [roadmap.md](roadmap.md) | `all` | `architecture` | Phased delivery milestones (M0–M6) and explicit deferred feature boundaries. |
@@ -31,7 +32,8 @@ Load only the documents whose `scope` matches your current task. Check frontmatt
 
 | ID | File | Status | Summary |
 | :--- | :--- | :--- | :--- |
-| `adr-0001` | [adr/0001-deferred-scripting.md](adr/0001-deferred-scripting.md) | `deferred` | Defer embedded runtime scripting (Lua/Rhai) until post-core; define extension-point invariants now. |
+| `adr-0001` | [adr/0001-deferred-scripting.md](adr/0001-deferred-scripting.md) | `deprecated` | Original deferred-scripting decision; superseded by ADR-0002. |
+| `adr-0002` | [adr/0002-ipc-bot-sdk.md](adr/0002-ipc-bot-sdk.md) | `active` | IPC-first external Python SDK (`sdk/python/`) and zero embedded VMs in `crustyd`/`crusty-tui`. |
 
 ## Frontmatter Contract
 

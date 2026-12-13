@@ -1,13 +1,15 @@
 ---
 id: adr-0001
-title: ADR-0001 — Defer Runtime Scripting Engine
-summary: Decision to defer embedded runtime scripting (e.g., Lua/Rhai) until post-core milestones while preserving clean extension points.
-status: deferred
+title: ADR-0001 — Defer Runtime Scripting Engine (Superseded by ADR-0002)
+summary: Original decision deferring embedded runtime scripting; superseded by ADR-0002 (IPC-first external Python SDK and zero embedded VMs).
+status: deprecated
 scope: [crusty-tui, crusty-daemon]
-depends_on: [architecture, tui, daemon]
+depends_on: [architecture, tui, daemon, adr-0002]
 ---
 
-# ADR-0001: Defer Embedded Runtime Scripting
+# ADR-0001: Defer Embedded Runtime Scripting (Superseded)
+
+> **Superseded by [ADR-0002](0002-ipc-bot-sdk.md).** Crusty standardizes on IPC-first external bots (`sdk/python/`) and custom frontends over `crusty-ipc` rather than embedding a scripting VM in `crustyd` or `crusty-tui`. Kept for historical context.
 
 ## Context
 

@@ -516,6 +516,8 @@ impl NetworkManager {
                 network: network.to_string(),
                 target,
                 sender: Some(nick),
+                sender_mask: None,
+                account: None,
                 kind: kind.as_str().to_string(),
                 text: display_text,
                 msgid: None,
@@ -1118,6 +1120,8 @@ async fn handle_core_event(
         CoreEvent::ChannelJoined {
             channel,
             nick,
+            sender_mask,
+            account,
             is_self,
         } => {
             {
@@ -1131,10 +1135,15 @@ async fn handle_core_event(
                 });
                 ch.members
                     .entry(nick.to_ascii_lowercase())
+                    .and_modify(|m| {
+                        if account.is_some() {
+                            m.account = account.clone();
+                        }
+                    })
                     .or_insert_with(|| ChannelMemberDto {
                         nick: nick.clone(),
                         prefixes: Vec::new(),
-                        account: None,
+                        account: account.clone(),
                         away: None,
                     });
             }
@@ -1147,8 +1156,8 @@ async fn handle_core_event(
                 msgid: None,
                 kind: MessageKind::Join,
                 sender_nick: Some(nick.clone()),
-                sender_mask: None,
-                account: None,
+                sender_mask: sender_mask.clone(),
+                account: account.clone(),
                 body: format!("{nick} joined {channel}"),
                 tags: BTreeMap::new(),
                 is_highlight: false,
@@ -1157,12 +1166,16 @@ async fn handle_core_event(
                 network: net_name.to_string(),
                 channel,
                 nick,
+                sender_mask,
+                account,
                 is_self,
             });
         }
         CoreEvent::ChannelParted {
             channel,
             nick,
+            sender_mask,
+            account,
             reason,
             is_self,
         } => {
@@ -1184,8 +1197,8 @@ async fn handle_core_event(
                 msgid: None,
                 kind: MessageKind::Part,
                 sender_nick: Some(nick.clone()),
-                sender_mask: None,
-                account: None,
+                sender_mask: sender_mask.clone(),
+                account: account.clone(),
                 body: reason.clone().unwrap_or_default(),
                 tags: BTreeMap::new(),
                 is_highlight: false,
@@ -1194,6 +1207,8 @@ async fn handle_core_event(
                 network: net_name.to_string(),
                 channel,
                 nick,
+                sender_mask,
+                account,
                 reason,
                 is_self,
             });
@@ -1202,6 +1217,8 @@ async fn handle_core_event(
             channel,
             nick,
             by,
+            sender_mask,
+            account,
             reason,
             is_self,
         } => {
@@ -1223,8 +1240,8 @@ async fn handle_core_event(
                 msgid: None,
                 kind: MessageKind::Kick,
                 sender_nick: by.clone(),
-                sender_mask: None,
-                account: None,
+                sender_mask: sender_mask.clone(),
+                account: account.clone(),
                 body: format!("{nick}: {}", reason.as_deref().unwrap_or("")),
                 tags: BTreeMap::new(),
                 is_highlight: false,
@@ -1234,6 +1251,8 @@ async fn handle_core_event(
                 channel,
                 nick,
                 by,
+                sender_mask,
+                account,
                 reason,
                 is_self,
             });
@@ -1358,8 +1377,8 @@ async fn handle_core_event(
                 msgid: msgid.clone(),
                 kind: msg_kind,
                 sender_nick: sender_nick.clone(),
-                sender_mask,
-                account,
+                sender_mask: sender_mask.clone(),
+                account: account.clone(),
                 body: clean_text.clone(),
                 tags: tags.0.clone(),
                 is_highlight,
@@ -1369,6 +1388,8 @@ async fn handle_core_event(
                 network: net_name.to_string(),
                 target: target_display,
                 sender: sender_nick,
+                sender_mask,
+                account,
                 kind: kind_str,
                 text: clean_text,
                 msgid,
@@ -1423,8 +1444,8 @@ async fn handle_core_event(
                 msgid: msgid.clone(),
                 kind: MessageKind::Action,
                 sender_nick: sender_nick.clone(),
-                sender_mask,
-                account,
+                sender_mask: sender_mask.clone(),
+                account: account.clone(),
                 body: act.clone(),
                 tags: tags.0.clone(),
                 is_highlight,
@@ -1434,6 +1455,8 @@ async fn handle_core_event(
                 network: net_name.to_string(),
                 target: target_display,
                 sender: sender_nick,
+                sender_mask,
+                account,
                 kind: "action".into(),
                 text: act,
                 msgid,

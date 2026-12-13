@@ -47,7 +47,20 @@ unix_socket = "$XDG_RUNTIME_DIR/crusty/crustyd.sock"
 # tls_listen = "0.0.0.0:6698"
 # tls_cert = "..."
 # tls_key = "..."
-# auth_token = { env = "CRUSTY_IPC_TOKEN" }
+# auth_token = { env = "CRUSTY_IPC_TOKEN" }      # global admin token (required on TLS)
+# require_token_on_unix = false                  # set true to enforce tokens on Unix socket too
+
+# Optional least-privilege scoped IPC clients (bots, read-only monitors, etc.):
+# [[ipc.clients]]
+# name = "greeter-bot"
+# token = { env = "GREETER_BOT_TOKEN" }
+# role = "bot"                                   # "admin" | "bot" | "readonly"
+# networks = ["libera"]                          # optional allowlist
+# targets = ["#rust"]                            # optional channel/target allowlist (case-insensitive)
+# allow_history = false                          # opt in to history.fetch / history.search
+# allow_raw = false                              # opt in to message.raw (requires ipc.allow_raw_commands)
+# allow_methods = []                             # optional extra method globs (e.g. "history.search")
+# deny_methods = ["channel.kick"]                # explicit denials always win
 
 [storage]
 db_dir = "$XDG_CONFIG_HOME/crusty/logs"

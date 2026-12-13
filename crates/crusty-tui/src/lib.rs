@@ -40,6 +40,6 @@ mod tests {
     #[test]
     fn banner_contains_ipc_version() {
         let banner = client_banner();
-        assert!(banner.contains("ipc=1.0"));
+        assert!(banner.contains(&format!("ipc={}", crusty_ipc::PROTOCOL_VERSION)));
     }
 }
