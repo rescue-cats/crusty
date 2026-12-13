@@ -23,6 +23,7 @@ Load only the documents whose `scope` matches your current task. Check frontmatt
 | `storage` | [storage.md](storage.md) | `crusty-storage` | `architecture` | SQLite + FTS5 schema, `StorageBackend` trait, pluggable flat-file `LogSink` (text/JSONL). |
 | `tui` | [tui.md](tui.md) | `crusty-tui` | `architecture`, `ipc-protocol`, `config` | `ratatui` + `crossterm` 3-pane UI, commands, keybindings, themes, standalone auto-spawn. |
 | `config` | [config.md](config.md) | `crusty-daemon`, `crusty-tui` | `architecture` | XDG layout, `daemon.toml` & `tui.toml` schemas, secret providers, CLI flags. |
+| `deploy` | [deploy.md](deploy.md) | `crusty-daemon`, `crusty-tui`, `docker` | `config`, `daemon`, `ipc-protocol` | Always-on `crustyd` deployment (`systemd`, Docker Compose), TLS 1.3 cert/pin setup, and tagging releases. |
 | `bots` | [bots.md](bots.md) | `crusty-ipc`, `crusty-daemon`, `sdk-python` | `architecture`, `ipc-protocol`, `config`, `adr-0002` | IPC-first bot hosting, scoped `[[ipc.clients]]` roles, and zero-dep Python 3 SDK (`sdk/python/`). |
 | `testing` | [testing.md](testing.md) | `all`, `workspace` | `architecture`, `protocol-irc`, `ipc-protocol`, `bouncer`, `tui` | Layered test pyramid, mock IRCd, `insta` TUI snapshots, Dockerized Ergo E2E, strict CI gates. |
 | `versioning` | [versioning.md](versioning.md) | `all`, `workspace` | `architecture`, `ipc-protocol`, `storage`, `testing` | Trunk-based Git flow, Conventional Commits, unified SemVer, IPC/DB compatibility, tag-driven releases. |

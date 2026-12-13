@@ -36,6 +36,7 @@ Read [docs/index.md](docs/index.md) or load the exact spec for your task:
 | SQLite + FTS5 schema, `StorageBackend`, flat-file `LogSink` | [docs/storage.md](docs/storage.md) |
 | TUI layout, commands, keybindings, themes, standalone UX | [docs/tui.md](docs/tui.md) |
 | XDG paths, `daemon.toml`, `tui.toml`, secret providers, CLI | [docs/config.md](docs/config.md) |
+| Always-on deployment (`systemd`, Docker Compose), TLS 1.3 & releases | [docs/deploy.md](docs/deploy.md) |
 | IPC-first bots, scoped client roles, Python SDK (`sdk/python/`) | [docs/bots.md](docs/bots.md) |
 | Test pyramid, mock IRCd, TUI snapshots, Ergo E2E, CI gates | [docs/testing.md](docs/testing.md) |
 | Git trunk flow, Conventional Commits, SemVer, IPC/DB versions, releases | [docs/versioning.md](docs/versioning.md) |

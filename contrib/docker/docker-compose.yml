@@ -1,0 +1,26 @@
+services:
+  crustyd:
+    image: ghcr.io/rescue-cats/crustyd:latest
+    container_name: crustyd
+    restart: unless-stopped
+    # Expose TLS 1.3 IPC port (bind to Tailscale/WireGuard IP if preferred, e.g. 100.x.y.z:6699:6699)
+    ports:
+      - "6699:6699"
+    # Distroless nonroot user (UID/GID 65532)
+    # Ensure host directories are readable/writable by 65532:65532 (or adjust user:)
+    volumes:
+      - ./config:/home/nonroot/.config/crusty
+      - ./data:/home/nonroot/.local/share/crusty
+      - ./certs:/certs:ro
+    environment:
+      # Optional: pass secrets via .env instead of files
+      # CRUSTY_IPC_TOKEN: ${CRUSTY_IPC_TOKEN}
+      # LIBERA_SASL_PASSWORD: ${LIBERA_SASL_PASSWORD}
+      RUST_LOG: info
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
