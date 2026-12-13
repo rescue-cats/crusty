@@ -663,6 +663,9 @@ channels = []
             )
         })
         .await;
+    // Discard any stale buffered events from the first session (e.g. duplicate Registered
+    // notifications from PhaseChanged + Registered) before reconnecting.
+    client.buffered.clear();
 
     client
         .rpc_ok(
