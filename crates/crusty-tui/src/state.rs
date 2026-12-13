@@ -124,16 +124,31 @@ impl BufferState {
     }
 
     pub fn push_message(&mut self, msg: DisplayMessage, is_active: bool) {
-        if let Some(ref mid) = msg.msgid {
-            if self
-                .messages
-                .iter()
-                .rev()
-                .take(64)
-                .any(|m| m.msgid.as_deref() == Some(mid.as_str()))
-            {
-                return;
+        let is_backdated = self
+            .messages
+            .last()
+            .is_some_and(|last| msg.ts_ms.saturating_add(5_000) < last.ts_ms);
+        let is_duplicate = self.messages.iter().rev().any(|m| {
+            if let (Some(ref a), Some(ref b)) = (&m.msgid, &msg.msgid) {
+                if a == b {
+                    return true;
+                }
             }
+            if m.sender == msg.sender && m.kind == msg.kind && m.text == msg.text {
+                let dt = (m.ts_ms - msg.ts_ms).abs();
+                // 1. Backdated server pre-join replay matching an already-displayed message (±2s).
+                if is_backdated && dt <= 2_000 {
+                    return true;
+                }
+                // 2. Live IPC event that raced behind an initial `history.fetch` DB row (`m.id.is_some()`).
+                if msg.id.is_none() && m.id.is_some() && dt <= 60_000 {
+                    return true;
+                }
+            }
+            false
+        });
+        if is_duplicate {
+            return;
         }
         if let Some(ref nick) = msg.sender {
             self.record_recent_nick(nick);
@@ -166,17 +181,19 @@ impl BufferState {
             self.loading_history = false;
             return;
         }
-        let mut incoming: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
+        let first_live_ts = self.messages.first().map(|m| m.ts_ms);
+        let mut older: Vec<DisplayMessage> = Vec::with_capacity(rows.len());
+        let mut newer: Vec<DisplayMessage> = Vec::new();
         for r in rows {
             let formatted_text = format_history_row(&self.display_name, &r);
             if let Some(existing) = self.messages.iter_mut().find(|m| {
                 m.id == Some(r.id)
                     || (r.msgid.is_some() && m.msgid == r.msgid)
-                    || (m.id.is_none()
-                        && m.sender == r.sender_nick
+                    || (m.sender == r.sender_nick
                         && m.kind == r.kind
                         && m.text == formatted_text
-                        && (m.ts_ms - r.ts_ms).abs() <= 60_000)
+                        && ((m.id.is_none() && (m.ts_ms - r.ts_ms).abs() <= 60_000)
+                            || (m.ts_ms - r.ts_ms).abs() <= 2_000))
             }) {
                 if existing.id.is_none() {
                     existing.id = Some(r.id);
@@ -186,13 +203,18 @@ impl BufferState {
                 }
                 continue;
             }
-            if incoming
-                .iter()
-                .any(|m| m.id == Some(r.id) || (r.msgid.is_some() && m.msgid == r.msgid))
-            {
+            let already_queued = older.iter().chain(newer.iter()).any(|m| {
+                m.id == Some(r.id)
+                    || (r.msgid.is_some() && m.msgid == r.msgid)
+                    || (m.sender == r.sender_nick
+                        && m.kind == r.kind
+                        && m.text == formatted_text
+                        && (m.ts_ms - r.ts_ms).abs() <= 2_000)
+            });
+            if already_queued {
                 continue;
             }
-            incoming.push(DisplayMessage {
+            let display = DisplayMessage {
                 id: Some(r.id),
                 msgid: r.msgid,
                 ts_ms: r.ts_ms,
@@ -201,14 +223,32 @@ impl BufferState {
                 text: formatted_text,
                 is_highlight: r.is_highlight,
                 is_echo: false,
-            });
+            };
+            if first_live_ts.is_some_and(|live_ts| display.ts_ms > live_ts) {
+                newer.push(display);
+            } else {
+                older.push(display);
+            }
         }
-        let added = incoming.len();
-        if added > 0 {
-            incoming.extend(std::mem::take(&mut self.messages));
-            self.messages = incoming;
+        let added_older = older.len();
+        if added_older > 0 {
+            older.extend(std::mem::take(&mut self.messages));
+            self.messages = older;
             if let Some(idx) = self.last_read_index {
-                self.last_read_index = Some(idx + added);
+                self.last_read_index = Some(idx + added_older);
+            }
+        }
+        for msg in newer {
+            let pos = self
+                .messages
+                .iter()
+                .position(|m| m.ts_ms > msg.ts_ms)
+                .unwrap_or(self.messages.len());
+            self.messages.insert(pos, msg);
+            if let Some(idx) = self.last_read_index {
+                if pos <= idx {
+                    self.last_read_index = Some(idx + 1);
+                }
             }
         }
         self.loading_history = false;
@@ -578,38 +618,98 @@ impl AppState {
                 phase,
                 nick,
             } => {
-                let view = self.ensure_network(&network);
-                view.phase = phase;
-                if !nick.is_empty() {
-                    view.nick = nick;
-                }
-                if phase == ConnectionPhaseDto::Disconnected {
-                    if let Some(net) = self.networks.get_mut(&network) {
-                        net.away = false;
+                let prev_phase = {
+                    let view = self.ensure_network(&network);
+                    let prev = view.phase;
+                    view.phase = phase;
+                    if !nick.is_empty() {
+                        view.nick = nick;
                     }
-                    for (id, buf) in &mut self.buffers {
-                        if id.network == network {
-                            buf.members.clear();
-                            buf.selected_nick_index = 0;
+                    prev
+                };
+                match phase {
+                    ConnectionPhaseDto::Disconnected | ConnectionPhaseDto::Reconnecting => {
+                        if let Some(net) = self.networks.get_mut(&network) {
+                            net.away = false;
+                        }
+                        for (id, buf) in &mut self.buffers {
+                            if id.network == network {
+                                buf.members.clear();
+                                buf.selected_nick_index = 0;
+                            }
+                        }
+                        if prev_phase != phase {
+                            let notice_text = if phase == ConnectionPhaseDto::Reconnecting {
+                                format!("Connection lost on {network}; reconnecting...")
+                            } else {
+                                format!("Disconnected from {network}")
+                            };
+                            if phase == ConnectionPhaseDto::Reconnecting {
+                                self.set_persistent_notice(notice_text.clone());
+                            }
+                            let server_id = BufferId::server(&network);
+                            let active_on_net = self
+                                .active_buffer
+                                .as_ref()
+                                .filter(|id| id.network == network && !id.is_server())
+                                .cloned();
+                            for target_id in std::iter::once(server_id).chain(active_on_net) {
+                                let is_active = self.active_buffer.as_ref() == Some(&target_id);
+                                if let Some(buf) = self.buffers.get_mut(&target_id) {
+                                    buf.push_message(
+                                        DisplayMessage {
+                                            id: None,
+                                            msgid: None,
+                                            ts_ms,
+                                            sender: None,
+                                            kind: "system".into(),
+                                            text: notice_text.clone(),
+                                            is_highlight: false,
+                                            is_echo: true,
+                                        },
+                                        is_active,
+                                    );
+                                }
+                            }
                         }
                     }
-                    let server_id = BufferId::server(&network);
-                    let is_active = self.active_buffer.as_ref() == Some(&server_id);
-                    if let Some(buf) = self.buffers.get_mut(&server_id) {
-                        buf.push_message(
-                            DisplayMessage {
-                                id: None,
-                                msgid: None,
-                                ts_ms,
-                                sender: None,
-                                kind: "system".into(),
-                                text: format!("Disconnected from {network}"),
-                                is_highlight: false,
-                                is_echo: true,
-                            },
-                            is_active,
-                        );
+                    ConnectionPhaseDto::Registered
+                        if prev_phase == ConnectionPhaseDto::Reconnecting =>
+                    {
+                        if self
+                            .status_notice
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("Connection lost on "))
+                        {
+                            self.clear_notice();
+                        }
+                        let msg_text = format!("Reconnected to {network}");
+                        let server_id = BufferId::server(&network);
+                        let active_on_net = self
+                            .active_buffer
+                            .as_ref()
+                            .filter(|id| id.network == network && !id.is_server())
+                            .cloned();
+                        for target_id in std::iter::once(server_id).chain(active_on_net) {
+                            let is_active = self.active_buffer.as_ref() == Some(&target_id);
+                            if let Some(buf) = self.buffers.get_mut(&target_id) {
+                                buf.push_message(
+                                    DisplayMessage {
+                                        id: None,
+                                        msgid: None,
+                                        ts_ms,
+                                        sender: None,
+                                        kind: "system".into(),
+                                        text: msg_text.clone(),
+                                        is_highlight: false,
+                                        is_echo: true,
+                                    },
+                                    is_active,
+                                );
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
             IpcEvent::ChannelJoined {

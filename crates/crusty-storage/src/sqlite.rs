@@ -652,7 +652,48 @@ fn db_insert_batch(
             Some(serde_json::to_string(&msg.tags)?)
         };
 
-        let row_id = {
+        // Deduplicate pre-join server history replays that lack a stable `msgid`
+        // (e.g., `server-time` replay without `msgid`, or servers minting fresh `msgid`s).
+        // - Backdated/historical rows (`ts_ms <= now_ms - 5s`) match within ±2s to absorb
+        //   local-clock vs `server-time` rounding.
+        // - Live rows without `msgid` only match exact `ts_ms` so intentional repeated messages
+        //   sent seconds apart are preserved.
+        let is_backdated = msg.ts_ms <= now_ms.saturating_sub(5_000);
+        let existing_dup_id: Option<i64> = if is_backdated || msg.msgid.is_none() {
+            let window_ms: i64 = if is_backdated { 2_000 } else { 0 };
+            let lo = msg.ts_ms.saturating_sub(window_ms);
+            let hi = msg.ts_ms.saturating_add(window_ms);
+            let mut dup_stmt = tx.prepare_cached(
+                "SELECT id FROM messages
+                 WHERE target_id = ?1
+                   AND ts_ms BETWEEN ?2 AND ?3
+                   AND network_id = ?4
+                   AND kind = ?5
+                   AND COALESCE(sender_nick, '') = ?6
+                   AND body = ?7
+                 LIMIT 1",
+            )?;
+            dup_stmt
+                .query_row(
+                    params![
+                        target_id,
+                        lo,
+                        hi,
+                        net_id,
+                        msg.kind.as_str(),
+                        msg.sender_nick.as_deref().unwrap_or(""),
+                        msg.body,
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+
+        let row_id = if let Some(dup_id) = existing_dup_id {
+            dup_id
+        } else {
             let mut insert_stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO messages (
                     network_id, target_id, ts_ms, msgid, kind,
@@ -1377,5 +1418,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deleted, 2);
+    }
+
+    #[tokio::test]
+    async fn replay_without_msgid_deduplicates_backdated_and_preserves_live_repeats() {
+        let db = SqliteStorage::open_in_memory().unwrap();
+
+        // 1. Historical/backdated message replayed on reconnect without msgid (or with new msgid)
+        let mut orig = sample_msg("#brasil", 1_000_000, "hcarpediem", "3 tb");
+        orig.msgid = None;
+        let id1 = db.insert_message(orig.clone()).await.unwrap();
+
+        let mut replay_no_id = orig.clone();
+        replay_no_id.ts_ms = 1_000_500; // within ±2s server-time rounding
+        let id2 = db.insert_message(replay_no_id).await.unwrap();
+        assert_eq!(id2, id1);
+
+        let mut replay_new_id = orig;
+        replay_new_id.msgid = Some("replayed-fresh-id".into());
+        let id3 = db.insert_message(replay_new_id).await.unwrap();
+        assert_eq!(id3, id1);
+
+        let hist = db
+            .fetch_history("libera", "#brasil", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].body, "3 tb");
+
+        // 2. Two live identical messages sent 500ms apart without msgid are both preserved
+        let now_ms = now_utc_ms();
+        let mut live1 = sample_msg("#brasil", now_ms, "alice", "lol");
+        live1.msgid = None;
+        let mut live2 = sample_msg("#brasil", now_ms + 500, "alice", "lol");
+        live2.msgid = None;
+        let live_ids = db.insert_batch(vec![live1, live2]).await.unwrap();
+        assert_ne!(live_ids[0], live_ids[1]);
+
+        let hist2 = db
+            .fetch_history("libera", "#brasil", HistoryCursor::Latest, 10)
+            .await
+            .unwrap();
+        assert_eq!(hist2.len(), 3);
     }
 }

@@ -111,8 +111,8 @@ pub struct KeepaliveConfig {
 impl Default for KeepaliveConfig {
     fn default() -> Self {
         Self {
-            idle_timeout: Duration::from_secs(90),
-            pong_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(45),
+            pong_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -159,6 +159,36 @@ impl KeepaliveWatchdog {
                 self.pending_ping = None;
             }
         }
+    }
+
+    /// Returns the idle timeout threshold configured on this watchdog.
+    #[must_use]
+    pub fn idle_timeout(&self) -> Duration {
+        self.config.idle_timeout
+    }
+
+    /// Triggers an immediate `PING` probe if no probe is already in flight and no server
+    /// activity has been observed for at least `stale_after`.
+    pub fn probe_if_stale(&mut self, now: Instant, stale_after: Duration) -> KeepaliveAction {
+        if self.pending_ping.is_some() {
+            return KeepaliveAction::None;
+        }
+        if now.saturating_duration_since(self.last_activity) >= stale_after {
+            return self.force_ping(now);
+        }
+        KeepaliveAction::None
+    }
+
+    /// Forces an immediate `PING` probe if none is currently pending (e.g., after a
+    /// wall-clock jump indicating OS suspend/resume where `CLOCK_MONOTONIC` froze).
+    pub fn force_ping(&mut self, now: Instant) -> KeepaliveAction {
+        if self.pending_ping.is_some() {
+            return KeepaliveAction::None;
+        }
+        self.counter = self.counter.wrapping_add(1);
+        let token = format!("crusty-{}", self.counter);
+        self.pending_ping = Some((token.clone(), now));
+        KeepaliveAction::SendPing(token)
     }
 
     /// Returns the next deadline at which [`Self::poll`] should be called.
@@ -245,6 +275,37 @@ mod tests {
         assert_eq!(wd.poll(t0 + Duration::from_secs(14)), KeepaliveAction::None);
         assert_eq!(
             wd.poll(t0 + Duration::from_secs(15)),
+            KeepaliveAction::TimedOut
+        );
+    }
+
+    #[test]
+    fn keepalive_probe_if_stale_and_force_ping() {
+        let t0 = Instant::now();
+        let mut wd = KeepaliveWatchdog::new(
+            KeepaliveConfig {
+                idle_timeout: Duration::from_secs(45),
+                pong_timeout: Duration::from_secs(15),
+            },
+            t0,
+        );
+
+        // Before stale threshold: no probe sent
+        assert_eq!(
+            wd.probe_if_stale(t0 + Duration::from_secs(10), Duration::from_secs(15)),
+            KeepaliveAction::None
+        );
+        // At/after stale threshold: sends PING immediately and starts pong_timeout
+        let action = wd.probe_if_stale(t0 + Duration::from_secs(15), Duration::from_secs(15));
+        assert!(matches!(action, KeepaliveAction::SendPing(_)));
+        // Duplicate probe while pending is a no-op
+        assert_eq!(
+            wd.force_ping(t0 + Duration::from_secs(16)),
+            KeepaliveAction::None
+        );
+        // Times out 15s after the probe if no PONG arrives
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(30)),
             KeepaliveAction::TimedOut
         );
     }
