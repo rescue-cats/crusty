@@ -26,7 +26,8 @@ pub use ctl::CtlCommand;
 pub use error::TuiError;
 pub use notify::Notifier;
 pub use state::{
-    AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane, SearchModalState,
+    AppState, BufferId, BufferKind, BufferState, ChatNickHit, DisplayMessage, FocusedPane,
+    HighlightedMessage, SearchModalState, SearchScope,
 };
 pub use theme::Theme;
 

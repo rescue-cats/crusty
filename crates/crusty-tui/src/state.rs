@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -567,13 +567,113 @@ pub struct PaneAreas {
     pub nicklist: Option<(u16, u16, u16, u16)>,
 }
 
+/// Screen bounding box of a rendered sender nick in the chat pane (for double-click DM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatNickHit {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_end: u16,
+    pub nick: String,
+}
+
+/// Network scope for the interactive `/search` modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchScope {
+    /// Search across all networks' history.
+    Global,
+    /// Search only within the selected network names.
+    Networks(Vec<String>),
+}
+
 /// State for the interactive FTS5 `/search` popup modal.
 #[derive(Debug, Clone)]
 pub struct SearchModalState {
     pub query: String,
+    pub last_executed_query: Option<String>,
+    pub available_networks: Vec<String>,
+    pub scope: SearchScope,
+    /// Cursor index in the scope bar (`0` = Global, `1..=N` = specific network).
+    pub scope_cursor: usize,
     pub results: Vec<HistoryMessageDto>,
     pub selected: usize,
     pub error: Option<String>,
+}
+
+impl SearchModalState {
+    #[must_use]
+    pub fn new(initial_query: String, available_networks: Vec<String>) -> Self {
+        Self {
+            query: initial_query,
+            last_executed_query: None,
+            available_networks,
+            scope: SearchScope::Global,
+            scope_cursor: 0,
+            results: Vec::new(),
+            selected: 0,
+            error: None,
+        }
+    }
+
+    /// Cycles the scope bar: `Global -> [net_0] -> [net_1] -> ... -> Global`.
+    pub fn cycle_scope(&mut self) {
+        let total = 1 + self.available_networks.len();
+        self.scope_cursor = (self.scope_cursor + 1) % total;
+        if self.scope_cursor == 0 {
+            self.scope = SearchScope::Global;
+        } else if let Some(net) = self.available_networks.get(self.scope_cursor - 1) {
+            self.scope = SearchScope::Networks(vec![net.clone()]);
+        }
+    }
+
+    /// Toggles inclusion of the currently focused network in multi-network scope mode.
+    pub fn toggle_network_at_cursor(&mut self) {
+        if self.scope_cursor == 0 {
+            self.scope = SearchScope::Global;
+            return;
+        }
+        let Some(net) = self.available_networks.get(self.scope_cursor - 1).cloned() else {
+            return;
+        };
+        match &mut self.scope {
+            SearchScope::Global => {
+                self.scope = SearchScope::Networks(vec![net]);
+            }
+            SearchScope::Networks(list) => {
+                if let Some(pos) = list.iter().position(|n| n == &net) {
+                    list.remove(pos);
+                    if list.is_empty() {
+                        self.scope = SearchScope::Global;
+                        self.scope_cursor = 0;
+                    }
+                } else {
+                    list.push(net);
+                }
+            }
+        }
+    }
+}
+
+/// Temporary visual highlight on a message jumped to from `/search`.
+#[derive(Debug, Clone)]
+pub struct HighlightedMessage {
+    pub buffer_id: BufferId,
+    pub msg_id: Option<i64>,
+    pub ts_ms: i64,
+    pub body: String,
+    pub expires_at: Instant,
+}
+
+impl HighlightedMessage {
+    #[must_use]
+    pub fn matches(&self, buffer_id: &BufferId, msg: &DisplayMessage) -> bool {
+        if &self.buffer_id != buffer_id {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (self.msg_id, msg.id) {
+            return a == b;
+        }
+        (msg.ts_ms - self.ts_ms).abs() <= 2_000 && msg.text == self.body
+    }
 }
 
 /// Complete, pure, I/O-free state for the `crusty` TUI.
@@ -587,6 +687,7 @@ pub struct AppState {
     pub focused_pane: FocusedPane,
     pub pending_close: Option<BufferId>,
     pub search_modal: Option<SearchModalState>,
+    pub highlighted_message: Option<HighlightedMessage>,
     pub input: InputState,
     pub status_notice: Option<String>,
     /// Optional auto-clear deadline for transient status notices.
@@ -595,6 +696,8 @@ pub struct AppState {
     pub last_terminal_width: Cell<u16>,
     /// Last rendered pane bounds (used for mouse wheel & click hit-testing).
     pub last_areas: Cell<PaneAreas>,
+    /// Last rendered sender nick hitboxes in the chat pane (used for double-click DM).
+    pub last_chat_nick_hits: RefCell<Vec<ChatNickHit>>,
     pub last_seq: u64,
     pub should_quit: bool,
     pub should_detach: bool,
@@ -612,11 +715,13 @@ impl AppState {
             focused_pane: FocusedPane::Chat,
             pending_close: None,
             search_modal: None,
+            highlighted_message: None,
             input: InputState::default(),
             status_notice: None,
             status_notice_expires_at: None,
             last_terminal_width: Cell::new(120),
             last_areas: Cell::new(PaneAreas::default()),
+            last_chat_nick_hits: RefCell::new(Vec::new()),
             last_seq: 0,
             should_quit: false,
             should_detach: false,
@@ -871,9 +976,17 @@ impl AppState {
             } => {
                 let id = BufferId::new(&network, &channel);
                 if is_self {
-                    self.buffers.remove(&id);
-                    if self.active_buffer.as_ref() == Some(&id) {
-                        self.active_buffer = Some(BufferId::server(&network));
+                    // Only remove the buffer on an explicit part while registered; preserve
+                    // open buffers if the server emits PART during disconnect/reconnect.
+                    let is_registered = self
+                        .networks
+                        .get(&network)
+                        .is_some_and(|n| n.phase == ConnectionPhaseDto::Registered);
+                    if is_registered {
+                        self.buffers.remove(&id);
+                        if self.active_buffer.as_ref() == Some(&id) {
+                            self.active_buffer = Some(BufferId::server(&network));
+                        }
                     }
                 } else if let Some(buf) = self.buffers.get_mut(&id) {
                     buf.members.retain(|m| !m.nick.eq_ignore_ascii_case(&nick));
@@ -1350,6 +1463,19 @@ impl AppState {
                 self.clear_notice();
                 return true;
             }
+        }
+        false
+    }
+
+    /// Clears the temporary search-jump highlight if its expiration deadline has passed.
+    pub fn clear_expired_highlight(&mut self, now: Instant) -> bool {
+        if self
+            .highlighted_message
+            .as_ref()
+            .is_some_and(|h| now >= h.expires_at)
+        {
+            self.highlighted_message = None;
+            return true;
         }
         false
     }
