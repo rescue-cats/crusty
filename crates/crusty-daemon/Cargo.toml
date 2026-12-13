@@ -13,7 +13,6 @@ path = "src/main.rs"
 [dependencies]
 async-trait.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
-crusty-bouncer = { path = "../crusty-bouncer" }
 crusty-core = { path = "../crusty-core" }
 crusty-ipc = { path = "../crusty-ipc" }
 crusty-storage = { path = "../crusty-storage" }

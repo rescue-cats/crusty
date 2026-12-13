@@ -244,7 +244,6 @@ pub struct DaemonConfig {
     pub ipc: IpcConfig,
     pub storage: StorageConfig,
     pub logging: LoggingConfig,
-    pub bouncer: BouncerConfig,
     pub networks: BTreeMap<String, NetworkConfig>,
 }
 
@@ -403,14 +402,6 @@ pub struct LoggingConfig {
     pub flat_files: bool,
     pub format: LogFormat,
     pub dir: Option<String>,
-}
-
-/// `[bouncer]` section of `daemon.toml` (parsed in M3; listener wired in M5).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BouncerConfig {
-    pub enabled: bool,
-    pub listen: Option<String>,
 }
 
 /// TLS verification mode for an upstream IRC network.
@@ -648,9 +639,6 @@ max_age_days = 365
 flat_files = true
 format = "jsonl"
 dir = "$XDG_DATA_HOME/crusty/logs"
-
-[bouncer]
-enabled = false
 
 [networks.libera]
 server = "irc.libera.chat"

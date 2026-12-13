@@ -4,10 +4,10 @@ use std::time::Duration;
 use crusty_daemon::{DaemonOptions, DaemonRuntime, XdgPaths};
 use crusty_ipc::{
     connect_unix, methods, ChannelJoinParams, ChannelPartParams, ChannelTopicParams,
-    ConnectionPhaseDto, EventEnvelope, IpcConnection, IpcEvent, MessageActionParams,
-    MessageSendParams, NetworkConnectParams, NetworkDisconnectParams, NickAwayParams,
-    NickChangeParams, NickWhoisParams, RpcRequest, RpcResponse, SessionHelloParams,
-    SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
+    ConnectionPhaseDto, EventEnvelope, HistoryFetchParams, HistoryFetchResult, IpcConnection,
+    IpcEvent, MessageActionParams, MessageSendParams, NetworkConnectParams,
+    NetworkDisconnectParams, NickAwayParams, NickChangeParams, NickWhoisParams, RpcRequest,
+    RpcResponse, SessionHelloParams, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
 };
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -489,6 +489,263 @@ channels = []
         .await;
 
     // Cleanly shut down daemon
+    client.rpc_ok(methods::DAEMON_SHUTDOWN, &json!({})).await;
+    daemon_task.await.unwrap();
+}
+
+/// Verifies disconnect -> reconnect -> channel rejoin against live Ergo IRCd does not
+/// duplicate stored messages in SQLite when Ergo replays channel history on join.
+#[tokio::test]
+#[ignore = "requires live Dockerized Ergo IRCd (set ERGO_ADDR)"]
+async fn daemon_ergo_e2e_reconnect_and_history_dedup() {
+    let addr = std::env::var("ERGO_ADDR").unwrap_or_else(|_| "127.0.0.1:6667".into());
+    let (host, port_str) = addr.rsplit_once(':').expect("ERGO_ADDR must be host:port");
+    let port: u16 = port_str.parse().expect("valid port");
+
+    wait_for_tcp(&addr).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg = XdgPaths {
+        config_dir: tmp.path().join("config"),
+        data_dir: tmp.path().join("data"),
+        runtime_dir: tmp.path().join("run"),
+    };
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+    std::fs::create_dir_all(&xdg.data_dir).unwrap();
+    std::fs::create_dir_all(&xdg.runtime_dir).unwrap();
+
+    let cfg_path = xdg.default_config_path();
+    let sock_path = xdg.default_socket_path();
+
+    let toml_cfg = format!(
+        r#"
+[networks.ergo]
+server = "{host}"
+port = {port}
+tls = false
+nick = "crustyd_dedup"
+username = "crustydedup"
+auto_connect = false
+channels = []
+"#
+    );
+    std::fs::write(&cfg_path, toml_cfg).unwrap();
+
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("crustyd.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+
+    let runtime = DaemonRuntime::start(opts, xdg).await.unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let conn = connect_unix(&sock_path).await.unwrap();
+    let mut client = E2eClient::new(conn);
+
+    client
+        .rpc_ok(
+            methods::SESSION_HELLO,
+            &SessionHelloParams {
+                protocol_version: PROTOCOL_VERSION.into(),
+                client_name: "daemon-ergo-dedup-e2e".into(),
+                token: None,
+                subscriptions: Some(SubscriptionFilter {
+                    networks: Some(vec!["ergo".into()]),
+                    event_kinds: None,
+                    ..SubscriptionFilter::default()
+                }),
+            },
+        )
+        .await;
+
+    let channel = "#crusty-e2e-dedup";
+    let unique_text = format!(
+        "dedup-probe-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+
+    // 1. Connect, join channel, send a unique message
+    client
+        .rpc_ok(
+            methods::NETWORK_CONNECT,
+            &NetworkConnectParams {
+                network: "ergo".into(),
+            },
+        )
+        .await;
+    client
+        .wait_event("initial Registered", |ev| {
+            matches!(
+                ev,
+                IpcEvent::NetworkStateChanged {
+                    network,
+                    phase: ConnectionPhaseDto::Registered,
+                    ..
+                } if network == "ergo"
+            )
+        })
+        .await;
+
+    client
+        .rpc_ok(
+            methods::CHANNEL_JOIN,
+            &ChannelJoinParams {
+                network: "ergo".into(),
+                channel: channel.into(),
+                key: None,
+            },
+        )
+        .await;
+    client
+        .wait_event("initial ChannelJoined", |ev| {
+            matches!(
+                ev,
+                IpcEvent::ChannelJoined {
+                    network,
+                    channel: ch,
+                    is_self: true,
+                    ..
+                } if network == "ergo" && ch == channel
+            )
+        })
+        .await;
+
+    client
+        .rpc_ok(
+            methods::MESSAGE_SEND,
+            &MessageSendParams {
+                network: "ergo".into(),
+                target: channel.into(),
+                text: unique_text.clone(),
+            },
+        )
+        .await;
+    client
+        .wait_event("echoed privmsg", |ev| {
+            matches!(
+                ev,
+                IpcEvent::MessageReceived {
+                    network,
+                    target,
+                    text,
+                    ..
+                } if network == "ergo" && target == channel && text == &unique_text
+            )
+        })
+        .await;
+
+    // 2. Disconnect, reconnect, and rejoin (triggers Ergo history replay on join)
+    client
+        .rpc_ok(
+            methods::NETWORK_DISCONNECT,
+            &NetworkDisconnectParams {
+                network: "ergo".into(),
+                reason: Some("testing reconnect dedup".into()),
+            },
+        )
+        .await;
+    client
+        .wait_event("Disconnected", |ev| {
+            matches!(
+                ev,
+                IpcEvent::NetworkStateChanged {
+                    network,
+                    phase: ConnectionPhaseDto::Disconnected,
+                    ..
+                } if network == "ergo"
+            )
+        })
+        .await;
+    // Discard any stale buffered events from the first session (e.g. duplicate Registered
+    // notifications from PhaseChanged + Registered) before reconnecting.
+    client.buffered.clear();
+
+    client
+        .rpc_ok(
+            methods::NETWORK_CONNECT,
+            &NetworkConnectParams {
+                network: "ergo".into(),
+            },
+        )
+        .await;
+    client
+        .wait_event("reconnected Registered", |ev| {
+            matches!(
+                ev,
+                IpcEvent::NetworkStateChanged {
+                    network,
+                    phase: ConnectionPhaseDto::Registered,
+                    ..
+                } if network == "ergo"
+            )
+        })
+        .await;
+
+    client
+        .rpc_ok(
+            methods::CHANNEL_JOIN,
+            &ChannelJoinParams {
+                network: "ergo".into(),
+                channel: channel.into(),
+                key: None,
+            },
+        )
+        .await;
+    client
+        .wait_event("rejoined ChannelJoined", |ev| {
+            matches!(
+                ev,
+                IpcEvent::ChannelJoined {
+                    network,
+                    channel: ch,
+                    is_self: true,
+                    ..
+                } if network == "ergo" && ch == channel
+            )
+        })
+        .await;
+
+    // Allow brief storage flush after any replay batch
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 3. Query SQLite history via IPC and assert unique_text was stored exactly once
+    let resp = client
+        .rpc(
+            methods::HISTORY_FETCH,
+            &HistoryFetchParams {
+                network: "ergo".into(),
+                target: channel.into(),
+                limit: 50,
+                before_id: None,
+                after_id: None,
+                before_ts_ms: None,
+                after_ts_ms: None,
+            },
+        )
+        .await;
+    assert!(
+        resp.error.is_none(),
+        "history.fetch failed: {:?}",
+        resp.error
+    );
+    let history: HistoryFetchResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+    let matches = history
+        .messages
+        .iter()
+        .filter(|m| m.body == unique_text)
+        .count();
+    assert_eq!(
+        matches, 1,
+        "expected unique message to appear exactly once after reconnect replay, found {matches}"
+    );
+
     client.rpc_ok(methods::DAEMON_SHUTDOWN, &json!({})).await;
     daemon_task.await.unwrap();
 }

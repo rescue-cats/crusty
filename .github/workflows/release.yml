@@ -46,6 +46,24 @@ jobs:
           cache-from: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:test
           cache-to: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:test,mode=max
 
+      - name: Build static release artifacts for Python SDK integration
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: artifacts
+          outputs: type=local,dest=dist
+          cache-from: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:runtime
+          cache-to: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:runtime,mode=max
+
+      - name: Run Python SDK unit & live crustyd integration tests
+        uses: docker/build-push-action@v6
+        with:
+          context: sdk/python
+          file: sdk/python/Dockerfile
+          target: integration
+          push: false
+          build-contexts: crustyd-artifacts=./dist
+
       - name: Build E2E test image (release-only)
         uses: docker/build-push-action@v6
         with:
@@ -71,7 +89,7 @@ jobs:
             crusty-e2e:release
 
   build-binaries:
-    name: Build Static Binaries (${{ matrix.target }})
+    name: Build Static Binaries & Native OCI (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -90,14 +108,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compute lowercased repo name
+      - name: Compute lowercased repo & owner names
         id: cache
-        run: echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GHCR for BuildKit cache
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -122,11 +142,34 @@ jobs:
             "release-assets/crusty-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
             crustyd crusty
 
-      - name: Upload artifact
+      - name: Upload binary archive
         uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.target }}
           path: release-assets/*.tar.gz
+
+      - name: Push native crustyd OCI image by digest (no QEMU)
+        id: push_oci
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          build-args: CARGO_PROFILE=dist
+          outputs: type=image,name=ghcr.io/${{ steps.cache.outputs.owner }}/crustyd,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-${{ matrix.arch }}
+
+      - name: Export native OCI digest
+        run: |
+          mkdir -p digests
+          digest="${{ steps.push_oci.outputs.digest }}"
+          touch "digests/${digest#sha256:}"
+
+      - name: Upload OCI digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
 
   publish-release:
     name: Publish GitHub Release
@@ -165,19 +208,16 @@ jobs:
             release-assets/SHA256SUMS
 
   publish-oci:
-    name: Publish Multi-Arch crustyd OCI Image
+    name: Assemble Multi-Arch crustyd OCI Manifest
     needs: build-binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compute lowercased repo name
+      - name: Compute lowercased owner name
         id: cache
-        run: echo "repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        run: echo "owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -189,26 +229,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download native OCI digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
       - name: Extract OCI metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/crustyd
+          images: ghcr.io/${{ steps.cache.outputs.owner }}/crustyd
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      - name: Build and push multi-arch crustyd image (reusing native dist caches)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: runtime
-          platforms: linux/amd64,linux/arm64
-          build-args: CARGO_PROFILE=dist
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-amd64
-            type=registry,ref=ghcr.io/${{ steps.cache.outputs.repo }}/buildcache:dist-arm64
+      - name: Create multi-arch manifest list from native digests
+        env:
+          IMAGE: ghcr.io/${{ steps.cache.outputs.owner }}/crustyd
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          TAG_ARGS=""
+          for tag in $TAGS; do
+            TAG_ARGS="$TAG_ARGS -t $tag"
+          done
+          DIGEST_ARGS=""
+          for f in digests/*; do
+            DIGEST_ARGS="$DIGEST_ARGS ${IMAGE}@sha256:$(basename "$f")"
+          done
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $TAG_ARGS $DIGEST_ARGS

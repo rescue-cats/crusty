@@ -2,7 +2,7 @@
 id: ipc-protocol
 title: IPC Protocol Specification (crusty-ipc)
 summary: NDJSON JSON-RPC 2.0 wire protocol, transports, authentication, RPC methods, and push event stream between crustyd and clients.
-status: draft
+status: active
 scope: [crusty-ipc, crusty-daemon, crusty-tui]
 depends_on: [architecture]
 ---

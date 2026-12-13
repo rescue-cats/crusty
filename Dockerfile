@@ -38,12 +38,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/crusty-core/Cargo.toml crates/crusty-core/Cargo.toml
 COPY crates/crusty-ipc/Cargo.toml crates/crusty-ipc/Cargo.toml
 COPY crates/crusty-storage/Cargo.toml crates/crusty-storage/Cargo.toml
-COPY crates/crusty-bouncer/Cargo.toml crates/crusty-bouncer/Cargo.toml
 COPY crates/crusty-daemon/Cargo.toml crates/crusty-daemon/Cargo.toml
 COPY crates/crusty-tui/Cargo.toml crates/crusty-tui/Cargo.toml
 
 RUN set -eu; \
-    for c in crusty-core crusty-ipc crusty-storage crusty-bouncer crusty-daemon crusty-tui; do \
+    for c in crusty-core crusty-ipc crusty-storage crusty-daemon crusty-tui; do \
         mkdir -p "crates/$c/src"; \
         echo "" > "crates/$c/src/lib.rs"; \
     done; \
@@ -52,9 +51,12 @@ RUN set -eu; \
 
 # ------------------------------------------------------------------------------
 # Cached workspace + dev-dependency layer for test & e2e stages
+# Registry/git caches are mounted so raw .crate archives are not baked into layers.
 # ------------------------------------------------------------------------------
 FROM manifests AS deps
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    set -eu; \
     cargo test --locked --release --workspace --all-features --no-run; \
     rm -rf /app/target/release/.fingerprint/crusty-* \
            /app/target/release/deps/libcrusty_* \
@@ -68,7 +70,9 @@ RUN set -eu; \
 FROM deps AS test-deps
 RUN apk add --no-cache git && rustup component add rustfmt clippy
 COPY --from=test-tools /usr/local/cargo/bin/cargo-deny /usr/local/cargo/bin/cargo-deny
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    set -eu; \
     cargo clippy --locked --release --workspace --all-targets --all-features; \
     rm -rf /app/target/release/.fingerprint/crusty-* \
            /app/target/release/deps/libcrusty_* \
@@ -79,7 +83,9 @@ RUN set -eu; \
 # ------------------------------------------------------------------------------
 FROM manifests AS deps-static
 ARG CARGO_PROFILE=release
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    set -eu; \
     HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"; \
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --profile "${CARGO_PROFILE}" --workspace --bins --target "${HOST_TRIPLE}"; \
     rm -rf "/app/target/${HOST_TRIPLE}/${CARGO_PROFILE}/.fingerprint/crusty-"* \
@@ -104,7 +110,10 @@ COPY crates ./crates
 COPY scripts ./scripts
 COPY deny.toml ./deny.toml
 
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=crusty-advisory-dbs,target=/usr/local/cargo/advisory-dbs \
+    set -eu; \
     cargo fmt --all -- --check; \
     cargo clippy --locked --release --workspace --all-targets --all-features -- -D warnings; \
     cargo test --locked --release --workspace; \
@@ -115,7 +124,9 @@ RUN set -eu; \
 # E2E Test Runner stage (runs against external/Dockerized Ergo IRCd)
 # ------------------------------------------------------------------------------
 FROM source AS e2e
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    set -eu; \
     rm -f /app/target/release/deps/*e2e*; \
     cargo test --locked --release -p crusty-core --test ergo_e2e --no-run; \
     cargo test --locked --release -p crusty-daemon --test daemon_ergo_e2e --no-run; \
@@ -130,7 +141,9 @@ ENTRYPOINT ["sh", "-c", "set -eu; for bin in /e2e-tests/*; do [ -x \"$bin\" ] &&
 FROM deps-static AS builder
 ARG CARGO_PROFILE=release
 COPY crates ./crates
-RUN set -eu; \
+RUN --mount=type=cache,id=crusty-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=crusty-cargo-git,target=/usr/local/cargo/git \
+    set -eu; \
     HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"; \
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --profile "${CARGO_PROFILE}" --workspace --bins --target "${HOST_TRIPLE}"; \
     mkdir -p /out; \

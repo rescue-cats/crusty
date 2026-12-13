@@ -2,7 +2,7 @@
 id: storage
 title: Storage & Logging Specification (crusty-storage)
 summary: StorageBackend trait, SQLite + FTS5 schema for history/bouncer replay/read-markers, and pluggable flat-file LogSink.
-status: draft
+status: active
 scope: [crusty-storage]
 depends_on: [architecture]
 ---
@@ -24,9 +24,9 @@ depends_on: [architecture]
 
 ## Primary Store: SQLite + FTS5
 
-- **Location:** `$XDG_DATA_HOME/crusty/crusty.db` (configurable).
+- **Location:** Per-network SQLite databases under `$XDG_CONFIG_HOME/crusty/logs/<network>.db` (configurable via `storage.db_dir`; legacy single-file `storage.db_path` still supported).
 - **Pragmas:** `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`.
-- **Migrations:** Versioned SQL migrations embedded in binary, applied automatically on startup.
+- **Migrations:** Versioned SQL migrations embedded in binary (`0001_init.sql` through `0003_unique_msgid.sql` for replay deduplication), applied automatically on startup.
 
 ### Core Schema
 

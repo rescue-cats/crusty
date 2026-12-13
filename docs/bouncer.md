@@ -2,14 +2,17 @@
 id: bouncer
 title: IRCv3 Bouncer Specification (crusty-bouncer)
 summary: IRCv3 server listener for 3rd-party IRC clients, multi-client state sync, chathistory, and read-marker bridging.
-status: draft
+status: deferred
 scope: [crusty-bouncer, crusty-daemon]
 depends_on: [architecture, protocol-irc, daemon, storage]
 ---
 
-# IRCv3 Bouncer Specification (`crusty-bouncer`)
+# IRCv3 Bouncer Specification (`crusty-bouncer`) — Deferred (Post-1.0)
 
-`crusty-bouncer` is an optional frontend inside `crustyd` that speaks the **IRC / IRCv3 server protocol** to 3rd-party IRC clients (WeeChat, Halloy, Irssi, mobile clients) while sharing the exact same upstream connections, event bus, and SQLite storage as `crusty-tui`.
+> [!NOTE]
+> **Status:** Deferred to post-1.0. For `crusty` (TUI/CLI) and `crusty-ipc` bots, `crustyd` already provides full always-on bouncer behavior out of the box (persistent IRC connections, SQLite history replay, read-marker sync, and TLS 1.3 remote attach). `crusty-bouncer` is only needed if/when exposing an IRCv3 server listener for 3rd-party IRC clients (e.g., mobile apps, WeeChat, Halloy, Irssi).
+
+`crusty-bouncer` is a planned optional frontend inside `crustyd` that speaks the **IRC / IRCv3 server protocol** to 3rd-party IRC clients while sharing the exact same upstream connections, event bus, and SQLite storage as `crusty-tui`.
 
 ## Listener & Authentication
 

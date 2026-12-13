@@ -2,7 +2,7 @@
 id: protocol-irc
 title: IRC & IRCv3 Protocol Specification
 summary: Wire parser, IRCv3 capabilities, SASL auth, TLS/SOCKS5 transport, CTCP, flood control, and deferred features for crusty-core.
-status: draft
+status: active
 scope: [crusty-core]
 depends_on: [architecture]
 ---
@@ -24,7 +24,7 @@ Targets **Modern IRC** (`modern.ircdocs.horse`) + **IRCv3** specifications.
 - **TLS:** `rustls` (TLS 1.2/1.3, WebPKI + system roots, optional client certificate for mTLS / SASL `EXTERNAL`, optional pinned SHA-256 fingerprint for self-signed servers).
 - **Proxy:** SOCKS5 (with remote DNS resolution for Tor/privacy) configurable per network.
 - **Reconnect:** Exponential backoff with jitter (e.g., 2s base, 300s cap, reset after stable registration). Distinguish fatal auth errors from transient network drops.
-- **Keepalive:** Idle `PING` / `PONG` watchdog with configurable timeout; disconnect and trigger reconnect on missed `PONG`.
+- **Keepalive:** Idle `PING` / `PONG` watchdog with configurable timeout (45s idle / 15s pong default), outbound-stale probing, and wall-clock (`SystemTime`) jump detection for OS suspend/resume; disconnect and trigger reconnect on missed `PONG`.
 - **Flood Control:** Per-connection token-bucket / leaky-bucket outbound send queue with priority tiers:
   1. Control (`PONG`, `QUIT`, `CAP`, `AUTHENTICATE`)
   2. Interactive (`PRIVMSG`, `NOTICE`, `JOIN`, `PART`)
