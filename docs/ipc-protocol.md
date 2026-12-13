@@ -34,10 +34,10 @@ All communication between `crustyd` and any client (`crusty-tui`, `crusty ctl`, 
 ## Session Handshake & Filtering
 
 1. Client MUST send `session.hello` first:
-   - `protocol_version`: semver major/minor (e.g., `"1.0"`).
+   - `protocol_version`: semver major/minor (e.g., `"1.1"`).
    - `client_name`: `"crusty-tui"` | `"crusty-ctl"` | custom bot name.
-   - `token`: required for TLS TCP; optional for Unix socket.
-   - `subscriptions`: optional filter (`networks`, `event_kinds`) so bots only receive relevant events.
+   - `token`: required for TLS TCP; optional for Unix socket (unless `ipc.require_token_on_unix = true`; presenting a scoped `[[ipc.clients]]` token on Unix socket activates that client's scope).
+   - `subscriptions`: optional filter (`networks`, `event_kinds`, `targets`, `ignore_echo`) so bots only receive relevant events.
 2. Daemon replies with `server_version`, `protocol_version`, `session_id`, and `last_seq`.
 
 ## Core RPC Methods
@@ -47,7 +47,7 @@ All communication between `crustyd` and any client (`crusty-tui`, `crusty ctl`, 
 | `session.*` | `session.hello`, `session.ping`, `session.subscribe`, `session.detach` | Handshake, keepalive, update event filters, graceful disconnect. |
 | `daemon.*` | `daemon.status`, `daemon.reload`, `daemon.shutdown` | Health/uptime, reload `daemon.toml`, clean stop. |
 | `network.*` | `network.list`, `network.connect`, `network.disconnect`, `network.add`, `network.remove` | Manage IRC network connections & state snapshot. |
-| `channel.*` | `channel.list`, `channel.join`, `channel.part`, `channel.topic`, `channel.names`, `channel.mode` | Channel lifecycle and metadata. |
+| `channel.*` | `channel.list`, `channel.join`, `channel.part`, `channel.topic`, `channel.names`, `channel.mode`, `channel.kick`, `channel.invite` | Channel lifecycle, moderation, and metadata. |
 | `message.*` | `message.send`, `message.notice`, `message.action`, `message.ctcp`, `message.raw` | Send messages/CTCP or raw IRC line (if permitted). |
 | `history.*` | `history.fetch`, `history.search`, `history.mark_read` | Paginated backlog query (cursor by `id`/`ts`), FTS5 search, update read-marker. |
 | `nick.*` | `nick.change`, `nick.whois`, `nick.away` | User identity & presence actions. |
@@ -57,8 +57,8 @@ All communication between `crustyd` and any client (`crusty-tui`, `crusty ctl`, 
 Every event carries a monotonically increasing `seq` (per daemon run) and UTC RFC 3339 `ts`:
 
 - `network.state_changed` — connection phase transitions, nick changes, `ISUPPORT`/caps ready.
-- `channel.joined` / `channel.parted` / `channel.kicked` / `channel.topic` / `channel.mode` / `channel.names_updated`.
-- `message.received` — `PRIVMSG`, `NOTICE`, `ACTION` (includes `network`, `target`, `sender`, `text`, `msgid`, `server_time`, `tags`, `is_highlight`, `is_echo`).
+- `channel.joined` / `channel.parted` / `channel.kicked` (include optional `sender_mask` and `account` when available) / `channel.topic` / `channel.mode` / `channel.names_updated`.
+- `message.received` — `PRIVMSG`, `NOTICE`, `ACTION` (includes `network`, `target`, `sender`, `sender_mask`, `account`, `text`, `msgid`, `server_time`, `tags`, `is_highlight`, `is_echo`).
 - `user.nick` / `user.quit` / `user.away` / `user.account`.
 - `read_marker.updated` — synced across TUI, bouncer clients, and server `draft/read-marker`.
 - `server.reply` — formatted IRC server numeric replies (`WHOIS`, `AWAY`, channel modes/banlist, MOTD/LUSERS, errors), `INVITE`, `ERROR`, and IRCv3 standard replies (`FAIL`/`WARN`/`NOTE`).
@@ -74,3 +74,4 @@ Every event carries a monotonically increasing `seq` (per daemon run) and UTC RF
 | `-32002` | `rate_limited` / outbound queue full. |
 | `-32003` | `storage_error` / query failed. |
 | `-32004` | `version_mismatch` / incompatible `protocol_version`. |
+| `-32005` | `forbidden` / authenticated client attempted an RPC outside its `[[ipc.clients]]` policy. |

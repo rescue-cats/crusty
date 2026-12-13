@@ -14,7 +14,9 @@ pub mod network_manager;
 pub mod pid;
 pub mod storage_worker;
 
-pub use config::{DaemonConfig, LogFormat, NetworkConfig, SecretSource, XdgPaths};
+pub use config::{
+    DaemonConfig, IpcClientConfig, IpcClientRole, LogFormat, NetworkConfig, SecretSource, XdgPaths,
+};
 pub use daemon::{DaemonOptions, DaemonRuntime};
 pub use error::DaemonError;
 pub use event_bus::{CommandHandler, EventBus, EventConsumer};
@@ -41,7 +43,7 @@ mod tests {
     fn banner_contains_core_versions() {
         let banner = daemon_banner();
         assert!(banner.contains("crustyd"));
-        assert!(banner.contains("ipc=1.0"));
+        assert!(banner.contains(&format!("ipc={}", crusty_ipc::PROTOCOL_VERSION)));
         assert!(banner.contains(&format!("schema={}", crusty_storage::SCHEMA_VERSION)));
     }
 }

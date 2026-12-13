@@ -8,10 +8,12 @@ use crusty_storage::{JsonlSink, LogSink, PlainTextSink, RetentionPolicy, SqliteS
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::config::{DaemonConfig, LogFormat, LoggingConfig, XdgPaths};
+use crate::config::{DaemonConfig, IpcClientConfig, LogFormat, LoggingConfig, XdgPaths};
 use crate::error::DaemonError;
 use crate::event_bus::{EventBus, DEFAULT_EVENT_BUS_CAPACITY};
-use crate::ipc_server::{serve_connection, DaemonControl, IpcServerContext};
+use crate::ipc_server::{
+    serve_connection, DaemonControl, IpcServerContext, ResolvedIpcClient, SessionPolicy,
+};
 use crate::network_manager::{DefaultStreamConnector, NetworkManager, StreamConnector};
 use crate::pid::PidLock;
 use crate::storage_worker::StorageWorker;
@@ -142,6 +144,8 @@ impl DaemonRuntime {
             Some(src) => Some(src.resolve(config.allow_plaintext_secrets).await?),
             None => None,
         };
+        let resolved_clients =
+            resolve_ipc_clients(&config.ipc.clients, config.allow_plaintext_secrets).await?;
 
         if config.bouncer.enabled {
             tracing::warn!(
@@ -155,6 +159,8 @@ impl DaemonRuntime {
             Arc::clone(&networks),
             storage_worker.handle(),
             auth_token,
+            config.ipc.require_token_on_unix,
+            resolved_clients,
             config.ipc.allow_raw_commands,
             false,
             control_tx,
@@ -387,7 +393,11 @@ impl DaemonRuntime {
             Some(src) => Some(src.resolve(new_cfg.allow_plaintext_secrets).await?),
             None => None,
         };
+        let new_clients =
+            resolve_ipc_clients(&new_cfg.ipc.clients, new_cfg.allow_plaintext_secrets).await?;
         *self.ctx.auth_token.write().await = new_token;
+        *self.ctx.require_token_on_unix.write().await = new_cfg.ipc.require_token_on_unix;
+        *self.ctx.clients.write().await = new_clients;
         *self.ctx.allow_raw_commands.write().await = new_cfg.ipc.allow_raw_commands;
         *self.ctx.bouncer_enabled.write().await = new_cfg.bouncer.enabled;
 
@@ -468,4 +478,30 @@ fn build_log_sinks(
         LogFormat::Jsonl => Arc::new(JsonlSink::new(dir)),
     };
     Ok(vec![sink])
+}
+
+async fn resolve_ipc_clients(
+    clients: &[IpcClientConfig],
+    allow_plaintext: bool,
+) -> Result<Vec<ResolvedIpcClient>, DaemonError> {
+    let mut resolved = Vec::with_capacity(clients.len());
+    for cfg in clients {
+        if cfg.name.trim().is_empty() {
+            return Err(DaemonError::Config(
+                "[[ipc.clients]] entry must specify a non-empty 'name'".into(),
+            ));
+        }
+        let Some(ref src) = cfg.token else {
+            return Err(DaemonError::Config(format!(
+                "[[ipc.clients]] '{}' must specify a 'token'",
+                cfg.name
+            )));
+        };
+        let token = src.resolve(allow_plaintext).await?;
+        resolved.push(ResolvedIpcClient {
+            token,
+            policy: SessionPolicy::from_config(cfg),
+        });
+    }
+    Ok(resolved)
 }

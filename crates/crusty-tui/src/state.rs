@@ -616,7 +616,9 @@ impl AppState {
                 network,
                 channel,
                 nick,
+                account,
                 is_self,
+                ..
             } => {
                 let id = BufferId::new(&network, &channel);
                 let is_active = self.active_buffer.as_ref() == Some(&id);
@@ -629,7 +631,7 @@ impl AppState {
                     buf.members.push(ChannelMemberDto {
                         nick: nick.clone(),
                         prefixes: Vec::new(),
-                        account: None,
+                        account,
                         away: None,
                     });
                     buf.sort_members();
@@ -657,6 +659,7 @@ impl AppState {
                 nick,
                 reason,
                 is_self,
+                ..
             } => {
                 let id = BufferId::new(&network, &channel);
                 if is_self {
@@ -695,6 +698,7 @@ impl AppState {
                 by,
                 reason,
                 is_self,
+                ..
             } => {
                 let id = BufferId::new(&network, &channel);
                 let is_active = self.active_buffer.as_ref() == Some(&id);

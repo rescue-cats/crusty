@@ -176,6 +176,7 @@ channels = []
                 subscriptions: Some(SubscriptionFilter {
                     networks: Some(vec!["ergo".into()]),
                     event_kinds: None,
+                    ..SubscriptionFilter::default()
                 }),
             },
         )

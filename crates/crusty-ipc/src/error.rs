@@ -15,6 +15,7 @@ pub mod error_code {
     pub const RATE_LIMITED: i32 = -32002;
     pub const STORAGE_ERROR: i32 = -32003;
     pub const VERSION_MISMATCH: i32 = -32004;
+    pub const FORBIDDEN: i32 = -32005;
 }
 
 /// JSON-RPC 2.0 error object returned in [`crate::RpcResponse`].
@@ -55,6 +56,11 @@ impl RpcError {
     #[must_use]
     pub fn version_mismatch(msg: impl Into<String>) -> Self {
         Self::new(error_code::VERSION_MISMATCH, msg)
+    }
+
+    #[must_use]
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(error_code::FORBIDDEN, msg)
     }
 
     #[must_use]

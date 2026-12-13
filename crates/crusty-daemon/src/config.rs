@@ -303,6 +303,31 @@ impl DaemonConfig {
     }
 }
 
+/// Built-in authorization role preset for scoped `[[ipc.clients]]` entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IpcClientRole {
+    Admin,
+    #[default]
+    Bot,
+    Readonly,
+}
+
+/// Scoped IPC client authorization entry (`[[ipc.clients]]` in `daemon.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcClientConfig {
+    pub name: String,
+    pub token: Option<SecretSource>,
+    pub role: IpcClientRole,
+    pub networks: Option<Vec<String>>,
+    pub targets: Option<Vec<String>>,
+    pub allow_history: bool,
+    pub allow_raw: bool,
+    pub allow_methods: Vec<String>,
+    pub deny_methods: Vec<String>,
+}
+
 /// `[ipc]` section of `daemon.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,6 +337,8 @@ pub struct IpcConfig {
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub auth_token: Option<SecretSource>,
+    pub require_token_on_unix: bool,
+    pub clients: Vec<IpcClientConfig>,
     pub allow_raw_commands: bool,
     pub max_frame_len: usize,
 }
@@ -324,6 +351,8 @@ impl Default for IpcConfig {
             tls_cert: None,
             tls_key: None,
             auth_token: None,
+            require_token_on_unix: false,
+            clients: Vec::new(),
             allow_raw_commands: true,
             max_frame_len: crusty_ipc::DEFAULT_MAX_FRAME_LEN,
         }

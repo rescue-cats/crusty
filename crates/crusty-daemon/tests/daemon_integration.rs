@@ -9,10 +9,11 @@ use crusty_core::{
 };
 use crusty_daemon::{DaemonOptions, DaemonRuntime, StreamConnector, XdgPaths};
 use crusty_ipc::{
-    connect_tls, connect_unix, error_code, methods, ChannelNamesParams, ChannelNamesResult,
-    ConnectionPhaseDto, DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams,
-    HistoryFetchResult, HistoryMarkReadParams, HistorySearchParams, HistorySearchResult,
-    IpcConnection, IpcEvent, IpcTlsClientConfig, IpcTlsVerifyMode, MessageSendParams,
+    connect_tls, connect_unix, error_code, methods, ChannelInviteParams, ChannelKickParams,
+    ChannelNamesParams, ChannelNamesResult, ChannelPartParams, ConnectionPhaseDto,
+    DaemonReloadResult, DaemonStatusResult, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
+    HistoryMarkReadParams, HistorySearchParams, HistorySearchResult, IpcConnection, IpcEvent,
+    IpcTlsClientConfig, IpcTlsVerifyMode, MessageRawParams, MessageSendParams,
     NetworkDisconnectParams, NetworkListResult, RpcRequest, RpcResponse, SessionHelloParams,
     SessionHelloResult, SubscriptionFilter, WireFrame, PROTOCOL_VERSION,
 };
@@ -326,6 +327,7 @@ highlights = ["urgent"]
             subscriptions: Some(SubscriptionFilter {
                 networks: Some(vec!["mocknet".into()]),
                 event_kinds: Some(vec!["message.received".into()]),
+                ..SubscriptionFilter::default()
             }),
         },
     )
@@ -979,6 +981,7 @@ channels = ["#test"]
             subscriptions: Some(SubscriptionFilter {
                 networks: Some(vec!["noecho".into()]),
                 event_kinds: Some(vec!["message.received".into()]),
+                ..SubscriptionFilter::default()
             }),
         },
     )
@@ -1048,6 +1051,422 @@ channels = ["#test"]
     let _ = send_rpc(
         &mut client,
         4,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    daemon_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_bot_client_enforces_roles_targets_kick_invite_and_sender_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg = test_xdg(tmp.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+    std::fs::create_dir_all(&xdg.runtime_dir).unwrap();
+
+    let bot_tok_path = tmp.path().join("bot.token");
+    std::fs::write(&bot_tok_path, "bot-secret-token\n").unwrap();
+
+    let sock_path = xdg.runtime_dir.join("scoped.sock");
+    let db_path = tmp.path().join("scoped.db");
+    let cfg_path = xdg.config_dir.join("daemon.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r##"
+[ipc]
+unix_socket = "{sock}"
+allow_raw_commands = true
+
+[[ipc.clients]]
+name = "modbot"
+token = {{ file = "{bot_tok}" }}
+role = "bot"
+networks = ["botnet"]
+targets = ["#allowed"]
+allow_history = false
+allow_raw = false
+deny_methods = ["channel.part"]
+
+[storage]
+db_path = "{db}"
+
+[networks.botnet]
+server = "mock.local"
+port = 6667
+tls = false
+nick = "crustybot"
+auto_connect = true
+channels = ["#allowed"]
+"##,
+            sock = sock_path.display(),
+            bot_tok = bot_tok_path.display(),
+            db = db_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let server_stream = connector.register_stream("botnet").await;
+
+    let ircd_task = tokio::spawn(async move {
+        let (r, w) = split(server_stream);
+        let mut reader = IrcFrameReader::new(r);
+        let mut writer = IrcFrameWriter::new(w);
+
+        let mut saw_nick = false;
+        let mut saw_user = false;
+        let mut saw_cap_end = false;
+        while !(saw_nick && saw_user && saw_cap_end) {
+            let msg = reader.read_message().await.unwrap().unwrap();
+            match msg.command.as_str() {
+                "CAP" if msg.params.first().map(String::as_str) == Some("LS") => {
+                    writer
+                        .write_message(
+                            &":mock.local CAP * LS :account-tag extended-join"
+                                .parse()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                "CAP" if msg.params.first().map(String::as_str) == Some("REQ") => {
+                    let req = msg.params.get(1).cloned().unwrap_or_default();
+                    writer
+                        .write_message(&format!(":mock.local CAP * ACK :{req}").parse().unwrap())
+                        .await
+                        .unwrap();
+                }
+                "CAP" if msg.params.first().map(String::as_str) == Some("END") => {
+                    saw_cap_end = true;
+                }
+                "NICK" => saw_nick = true,
+                "USER" => saw_user = true,
+                _ => {}
+            }
+        }
+
+        writer
+            .write_message(
+                &":mock.local 001 crustybot :Welcome to botnet"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let join_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(join_msg.command, "JOIN");
+        writer
+            .write_message(
+                &":crustybot!bot@host JOIN #allowed botacct :Crusty Bot"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let names_msg = reader.read_message().await.unwrap().unwrap();
+        assert_eq!(names_msg.command, "NAMES");
+
+        // Wait briefly so the scoped bot IPC client is subscribed before pushing events.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Disallowed channel message (must be hidden from scoped bot)
+        writer
+            .write_message(
+                &"@account=secret_user :eve!e@host PRIVMSG #secret :top secret"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Allowed channel message with account-tag and full sender mask
+        writer
+            .write_message(
+                &"@account=alice_acct :alice!u@example.org PRIVMSG #allowed :!kick troll"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Expect KICK and INVITE from the scoped bot
+        let kick_msg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for KICK")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kick_msg.command, "KICK");
+        assert_eq!(kick_msg.params, vec!["#allowed", "troll", "spam"]);
+
+        let invite_msg = tokio::time::timeout(Duration::from_secs(5), reader.read_message())
+            .await
+            .expect("timeout waiting for INVITE")
+            .unwrap()
+            .unwrap();
+        assert_eq!(invite_msg.command, "INVITE");
+        assert_eq!(invite_msg.params, vec!["bob", "#allowed"]);
+    });
+
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("scoped.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg, connector)
+        .await
+        .unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    // Connect scoped bot with token over Unix socket + ignore_echo
+    let mut bot = connect_unix(&sock_path).await.unwrap();
+    let hello = send_rpc(
+        &mut bot,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "modbot".into(),
+            token: Some("bot-secret-token".into()),
+            subscriptions: Some(SubscriptionFilter {
+                networks: None,
+                event_kinds: Some(vec!["message.received".into()]),
+                targets: None,
+                ignore_echo: true,
+            }),
+        },
+    )
+    .await;
+    assert!(hello.error.is_none());
+
+    // Forbidden RPCs for role=bot / deny_methods / disallowed target
+    let shutdown_err = send_rpc(
+        &mut bot,
+        2,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(shutdown_err.error.unwrap().code, error_code::FORBIDDEN);
+
+    let hist_err = send_rpc(
+        &mut bot,
+        3,
+        methods::HISTORY_FETCH,
+        &HistoryFetchParams {
+            network: "botnet".into(),
+            target: "#allowed".into(),
+            before_id: None,
+            after_id: None,
+            before_ts_ms: None,
+            after_ts_ms: None,
+            limit: 10,
+        },
+    )
+    .await;
+    assert_eq!(hist_err.error.unwrap().code, error_code::FORBIDDEN);
+
+    let raw_err = send_rpc(
+        &mut bot,
+        4,
+        methods::MESSAGE_RAW,
+        &MessageRawParams {
+            network: "botnet".into(),
+            line: "PING :x".into(),
+        },
+    )
+    .await;
+    assert_eq!(raw_err.error.unwrap().code, error_code::FORBIDDEN);
+
+    let part_err = send_rpc(
+        &mut bot,
+        5,
+        methods::CHANNEL_PART,
+        &ChannelPartParams {
+            network: "botnet".into(),
+            channel: "#allowed".into(),
+            reason: None,
+        },
+    )
+    .await;
+    assert_eq!(part_err.error.unwrap().code, error_code::FORBIDDEN);
+
+    let wrong_target_err = send_rpc(
+        &mut bot,
+        6,
+        methods::MESSAGE_SEND,
+        &MessageSendParams {
+            network: "botnet".into(),
+            target: "#secret".into(),
+            text: "nope".into(),
+        },
+    )
+    .await;
+    assert_eq!(wrong_target_err.error.unwrap().code, error_code::FORBIDDEN);
+
+    // Bot receives ONLY #allowed message, with sender_mask + account populated
+    let ev = read_next_event(&mut bot).await;
+    match ev.event {
+        IpcEvent::MessageReceived {
+            network,
+            target,
+            sender,
+            sender_mask,
+            account,
+            text,
+            ..
+        } => {
+            assert_eq!(network, "botnet");
+            assert_eq!(target, "#allowed");
+            assert_eq!(sender.as_deref(), Some("alice"));
+            assert_eq!(sender_mask.as_deref(), Some("alice!u@example.org"));
+            assert_eq!(account.as_deref(), Some("alice_acct"));
+            assert_eq!(text, "!kick troll");
+        }
+        other => panic!("expected message.received for #allowed, got {other:?}"),
+    }
+
+    // Allowed moderation RPCs: channel.kick & channel.invite
+    let kick_resp = send_rpc(
+        &mut bot,
+        7,
+        methods::CHANNEL_KICK,
+        &ChannelKickParams {
+            network: "botnet".into(),
+            channel: "#allowed".into(),
+            nick: "troll".into(),
+            reason: Some("spam".into()),
+        },
+    )
+    .await;
+    assert!(kick_resp.error.is_none());
+
+    let invite_resp = send_rpc(
+        &mut bot,
+        8,
+        methods::CHANNEL_INVITE,
+        &ChannelInviteParams {
+            network: "botnet".into(),
+            channel: "#allowed".into(),
+            nick: "bob".into(),
+        },
+    )
+    .await;
+    assert!(invite_resp.error.is_none());
+
+    ircd_task.await.unwrap();
+
+    // Tokenless local Unix client still has admin role when require_token_on_unix = false
+    let mut admin = connect_unix(&sock_path).await.unwrap();
+    let admin_hello = send_rpc(
+        &mut admin,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "local-tui".into(),
+            token: None,
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(admin_hello.error.is_none());
+
+    let shutdown_ok = send_rpc(
+        &mut admin,
+        2,
+        methods::DAEMON_SHUTDOWN,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert!(shutdown_ok.error.is_none());
+    daemon_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn require_token_on_unix_rejects_tokenless_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg = test_xdg(tmp.path());
+    std::fs::create_dir_all(&xdg.config_dir).unwrap();
+    std::fs::create_dir_all(&xdg.runtime_dir).unwrap();
+
+    let admin_tok_path = tmp.path().join("admin.token");
+    std::fs::write(&admin_tok_path, "admin-only-token\n").unwrap();
+
+    let sock_path = xdg.runtime_dir.join("strict.sock");
+    let db_path = tmp.path().join("strict.db");
+    let cfg_path = xdg.config_dir.join("daemon.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[ipc]
+unix_socket = "{sock}"
+auth_token = {{ file = "{tok}" }}
+require_token_on_unix = true
+
+[storage]
+db_path = "{db}"
+"#,
+            sock = sock_path.display(),
+            tok = admin_tok_path.display(),
+            db = db_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let connector = Arc::new(MockIrcConnector::new());
+    let opts = DaemonOptions {
+        config_path: cfg_path,
+        socket_override: Some(sock_path.clone()),
+        pid_file_override: Some(xdg.runtime_dir.join("strict.pid")),
+        ephemeral: false,
+        ephemeral_grace: Duration::from_secs(1),
+        install_signal_handlers: false,
+    };
+    let runtime = DaemonRuntime::start_with_connector(opts, xdg, connector)
+        .await
+        .unwrap();
+    let daemon_task = tokio::spawn(async move { runtime.run_until_shutdown().await.unwrap() });
+
+    let mut client = connect_unix(&sock_path).await.unwrap();
+    let no_tok = send_rpc(
+        &mut client,
+        1,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "anon".into(),
+            token: None,
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert_eq!(no_tok.error.unwrap().code, error_code::UNAUTHORIZED);
+
+    let ok = send_rpc(
+        &mut client,
+        2,
+        methods::SESSION_HELLO,
+        &SessionHelloParams {
+            protocol_version: PROTOCOL_VERSION.into(),
+            client_name: "admin".into(),
+            token: Some("admin-only-token".into()),
+            subscriptions: None,
+        },
+    )
+    .await;
+    assert!(ok.error.is_none());
+
+    let _ = send_rpc(
+        &mut client,
+        3,
         methods::DAEMON_SHUTDOWN,
         &serde_json::json!({}),
     )

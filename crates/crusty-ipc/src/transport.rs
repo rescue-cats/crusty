@@ -389,6 +389,8 @@ mod tests {
                         network: send_p.network,
                         target: send_p.target,
                         sender: Some("alice".into()),
+                        sender_mask: None,
+                        account: None,
                         kind: "privmsg".into(),
                         text: send_p.text,
                         msgid: Some("m-42".into()),
