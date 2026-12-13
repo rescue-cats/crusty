@@ -254,6 +254,75 @@ impl BufferState {
         self.loading_history = false;
     }
 
+    /// Merges newer catch-up history rows fetched after an IPC reconnect (`after_id` / `after_ts_ms`).
+    ///
+    /// Deduplicates against existing messages without altering `history_exhausted`, and updates
+    /// unread/highlight indicators when `is_active` is `false`.
+    pub fn merge_catchup_history(&mut self, rows: Vec<HistoryMessageDto>, is_active: bool) {
+        self.history_loaded = true;
+        self.loading_history = false;
+        if rows.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        let mut any_highlight = false;
+        for r in rows {
+            let formatted_text = format_history_row(&self.display_name, &r);
+            if let Some(existing) = self.messages.iter_mut().find(|m| {
+                m.id == Some(r.id)
+                    || (r.msgid.is_some() && m.msgid == r.msgid)
+                    || (m.sender == r.sender_nick
+                        && m.kind == r.kind
+                        && m.text == formatted_text
+                        && ((m.id.is_none() && (m.ts_ms - r.ts_ms).abs() <= 60_000)
+                            || (m.ts_ms - r.ts_ms).abs() <= 2_000))
+            }) {
+                if existing.id.is_none() {
+                    existing.id = Some(r.id);
+                }
+                if existing.msgid.is_none() {
+                    existing.msgid = r.msgid;
+                }
+                continue;
+            }
+            if r.is_highlight {
+                any_highlight = true;
+            }
+            let display = DisplayMessage {
+                id: Some(r.id),
+                msgid: r.msgid,
+                ts_ms: r.ts_ms,
+                sender: r.sender_nick,
+                kind: r.kind,
+                text: formatted_text,
+                is_highlight: r.is_highlight,
+                is_echo: false,
+            };
+            let pos = self
+                .messages
+                .iter()
+                .position(|m| m.ts_ms > display.ts_ms)
+                .unwrap_or(self.messages.len());
+            self.messages.insert(pos, display);
+            if let Some(idx) = self.last_read_index {
+                if pos <= idx {
+                    self.last_read_index = Some(idx + 1);
+                }
+            }
+            added += 1;
+        }
+        if added > 0 {
+            if is_active {
+                self.mark_read();
+            } else {
+                self.unread_count = self.unread_count.saturating_add(added);
+                if any_highlight {
+                    self.has_highlight = true;
+                }
+            }
+        }
+    }
+
     pub fn sort_members(&mut self) {
         self.members.sort_by(|a, b| {
             let ra = best_prefix_rank(&a.prefixes);

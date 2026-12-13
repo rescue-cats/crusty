@@ -21,12 +21,12 @@ Build bottom-up along the crate dependency DAG so every layer is independently t
 | **M3: Headless Daemon** | `crusty-daemon` (`crustyd`) | **Done** | `daemon.toml` + secret providers (`env`/`file`/`command`), `NetworkManager`, `EventBus`, `StorageWorker`, `IpcServer` (with scoped `[[ipc.clients]]` RBAC), hot reload (`SIGHUP`), graceful shutdown, `--ephemeral` mode. |
 | **M4: Default TUI & CLI** | `crusty-tui` (`crusty`) | **Done** | 3-pane `ratatui` UI, slash commands, tab completion, lazy scrollback pagination, `tui.toml` themes & keybindings, standalone auto-spawn of `crustyd`, remote TLS 1.3 attach, `crusty ctl` subcommands. |
 | **IPC Bot SDK (1.1)** | `crusty-ipc`, `crusty-daemon`, `sdk/python/` | **Done** | Scoped bot roles (`admin`/`bot`/`readonly`), `network.info` / `channel.info` / `channel.topic` / `channel.kick` / `channel.mode`, zero-dep Python 3 SDK (`CrustyClient`, `Bot`, guards, containerized unit + live integration tests). |
+| **M5: Connection & Resume Resilience** | `crusty-core`, `crusty-tui` | **Done** | 2s wall-clock `SuspendDetector` in `crusty-core` for immediate post-suspend `PING` probing (zero `unsafe`), plus `crusty-tui` automatic IPC reconnect with exponential backoff, offline UI responsiveness, and post-reconnect `after_id` history catch-up. |
 
 ## Active Milestones
 
 | Milestone | Scope | Deliverable & Exit Criteria |
 | :--- | :--- | :--- |
-| **M5: Connection & Resume Resilience** | `crusty-core`, `crusty-daemon`, `crusty-tui` | Linux OS wake-up detection (`CLOCK_BOOTTIME` `timerfd` or `systemd-logind` `PrepareForSleep`) for immediate probe/reconnect on resume; `crusty-tui` automatic reconnect & state resync when a remote `crustyd` TLS IPC link drops. |
 | **M6: `v0.1.0` Release Readiness** | Packaging, docs, release CI | Remote `crustyd` deployment templates (`systemd` unit, `docker-compose.yml`, TLS setup guide), verified native multi-arch binary + GHCR OCI release pipeline, cut `v0.1.0`. |
 
 ## Post-1.0 / Deferred Scope

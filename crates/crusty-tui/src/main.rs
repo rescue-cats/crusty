@@ -111,8 +111,20 @@ async fn async_main(local_offset: time::UtcOffset) {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) =
-                crusty_tui::app::run_interactive(client, event_rx, cfg, local_offset).await
+            let reconnect = crusty_tui::app::ReconnectContext {
+                xdg,
+                endpoint_override: Some(endpoint),
+                persist: cli.persist,
+                client_name: "crusty-tui".into(),
+            };
+            if let Err(e) = crusty_tui::app::run_interactive(
+                client,
+                event_rx,
+                cfg,
+                local_offset,
+                Some(reconnect),
+            )
+            .await
             {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -134,8 +146,20 @@ async fn async_main(local_offset: time::UtcOffset) {
                     std::process::exit(1);
                 }
             };
-            if let Err(e) =
-                crusty_tui::app::run_interactive(client, event_rx, cfg, local_offset).await
+            let reconnect = crusty_tui::app::ReconnectContext {
+                xdg,
+                endpoint_override: socket_override,
+                persist: cli.persist,
+                client_name: "crusty-tui".into(),
+            };
+            if let Err(e) = crusty_tui::app::run_interactive(
+                client,
+                event_rx,
+                cfg,
+                local_offset,
+                Some(reconnect),
+            )
+            .await
             {
                 eprintln!("error: {e}");
                 std::process::exit(1);

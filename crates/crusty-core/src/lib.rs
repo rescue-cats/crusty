@@ -27,6 +27,7 @@ pub use isupport::{ChanModes, PrefixSpec, ServerCapabilities};
 pub use queue::{FloodConfig, Priority, QueuePoll, SendQueue};
 pub use reconnect::{
     KeepaliveAction, KeepaliveConfig, KeepaliveWatchdog, ReconnectBackoff, ReconnectPolicy,
+    SuspendDetector,
 };
 pub use sasl::{SaslConfig, SaslStateMachine, SaslStep};
 pub use state::{

@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rand::Rng;
 
@@ -220,6 +220,36 @@ impl KeepaliveWatchdog {
     }
 }
 
+/// Detects OS suspend/resume wall-clock jumps where monotonic `Instant` freezes while
+/// real wall time advances. Zero `unsafe`, portable across Linux/macOS/Windows.
+#[derive(Debug, Clone)]
+pub struct SuspendDetector {
+    jump_threshold: Duration,
+    last_wall_time: SystemTime,
+}
+
+impl SuspendDetector {
+    #[must_use]
+    pub fn new(jump_threshold: Duration, now: SystemTime) -> Self {
+        Self {
+            jump_threshold,
+            last_wall_time: now,
+        }
+    }
+
+    /// Advances the detector to `now` and returns `true` if a forward wall-clock jump
+    /// of at least `jump_threshold` occurred since the previous check.
+    ///
+    /// Backwards clock adjustments (e.g. NTP step) return `false` and resync the baseline.
+    pub fn check(&mut self, now: SystemTime) -> bool {
+        let jumped = now
+            .duration_since(self.last_wall_time)
+            .is_ok_and(|elapsed| elapsed >= self.jump_threshold);
+        self.last_wall_time = now;
+        jumped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +338,25 @@ mod tests {
             wd.poll(t0 + Duration::from_secs(30)),
             KeepaliveAction::TimedOut
         );
+    }
+
+    #[test]
+    fn suspend_detector_detects_forward_jump_and_ignores_ntp_step_back() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut det = SuspendDetector::new(Duration::from_secs(10), t0);
+
+        // Normal 2s ticks do not trigger
+        assert!(!det.check(t0 + Duration::from_secs(2)));
+        assert!(!det.check(t0 + Duration::from_secs(4)));
+
+        // Backwards NTP adjustment does not trigger and resyncs baseline
+        let stepped_back = t0;
+        assert!(!det.check(stepped_back));
+        assert!(!det.check(stepped_back + Duration::from_secs(5)));
+
+        // Forward jump >= threshold triggers once, then resets baseline
+        let after_resume = stepped_back + Duration::from_secs(125);
+        assert!(det.check(after_resume));
+        assert!(!det.check(after_resume + Duration::from_secs(2)));
     }
 }

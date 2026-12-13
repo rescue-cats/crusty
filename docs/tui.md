@@ -13,7 +13,7 @@ depends_on: [architecture, ipc-protocol, config]
 
 ## Runtime Modes
 
-1. **Attach Mode (`crusty` when socket exists, or `crusty attach <endpoint>`):** Connects to running `crustyd`, runs `session.hello`, fetches initial snapshot (`network.list`, `history.fetch`), and streams live events.
+1. **Attach Mode (`crusty` when socket exists, or `crusty attach <endpoint>`):** Connects to running `crustyd`, runs `session.hello`, fetches initial snapshot (`network.list`, `history.fetch`), and streams live events. Automatically reconnects with exponential backoff on IPC drops or OS suspend/resume and catches up on missed messages (`after_id`) without exiting.
 2. **Standalone Mode (`crusty` when no daemon is running):** Auto-spawns a local ephemeral `crustyd --ephemeral --socket <temp_sock>` (or connects over an in-memory transport), attaches immediately, and shuts down the ephemeral daemon on `/quit` (unless `--persist` is passed).
 3. **CLI Control Mode (`crusty ctl <subcommand>`):** Non-interactive JSON/text CLI over `crusty-ipc` (e.g., `crusty ctl status`, `crusty ctl send libera #rust "hi"`, `crusty ctl reload`).
 
