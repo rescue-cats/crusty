@@ -22,7 +22,14 @@ Build bottom-up along the crate dependency DAG so every layer is independently t
 | **M4: Default TUI & CLI** | `crusty-tui` (`crusty`) | **Done** | 3-pane `ratatui` UI, slash commands, tab completion, lazy scrollback pagination, `tui.toml` themes & keybindings, standalone auto-spawn of `crustyd`, remote TLS 1.3 attach, `crusty ctl` subcommands. |
 | **IPC Bot SDK (1.1)** | `crusty-ipc`, `crusty-daemon`, `sdk/python/` | **Done** | Scoped bot roles (`admin`/`bot`/`readonly`), `network.info` / `channel.info` / `channel.topic` / `channel.kick` / `channel.mode`, zero-dep Python 3 SDK (`CrustyClient`, `Bot`, guards, containerized unit + live integration tests). |
 | **M5: Connection & Resume Resilience** | `crusty-core`, `crusty-tui` | **Done** | 2s wall-clock `SuspendDetector` in `crusty-core` for immediate post-suspend `PING` probing (zero `unsafe`), plus `crusty-tui` automatic IPC reconnect with exponential backoff, offline UI responsiveness, and post-reconnect `after_id` history catch-up. |
-| **M6: `v0.1.0` Release Readiness** | Packaging, docs, release CI | **Done** | Always-on `crustyd` deployment templates (`contrib/systemd/crustyd.service`, `contrib/docker/docker-compose.yml`), remote TLS 1.3 & release guide (`docs/deploy.md`), native multi-arch binary + GHCR OCI release pipeline ready to tag `v0.1.0`. |
+| **M6: `v0.1.0` Release Readiness** | Packaging, docs, release CI | **Done** | Always-on `crustyd` deployment templates (`contrib/systemd/crustyd.service`, `contrib/docker/docker-compose.yml`), remote TLS 1.3 & release guide (`docs/deploy.md`), native multi-arch binary + GHCR OCI release pipeline, `v0.1.0` tagged & published. |
+| **M7: TUI Ergonomics (`v0.2.0`)** | `crusty-tui` | **Done** | Highlight & DM terminal notifications (`bell` + OSC-9/OSC-777 with per-buffer cooldown), mouse wheel & click support with `/mouse [on|off]` toggle, and underlined + OSC-8 clickable URLs. |
+
+## Active Milestones
+
+| Milestone | Scope | Deliverable & Exit Criteria |
+| :--- | :--- | :--- |
+| **M8: Search & Ignore (`v0.2.0`)** | `crusty-storage`, `crusty-ipc`, `crusty-daemon`, `crusty-tui` | SQLite-backed daemon `/ignore` rules (`0004_ignores.sql`, `crusty-ipc 1.2` `ignore.add`/`remove`/`list` RPCs, wildcard nick/hostmask filtering & highlight suppression) + interactive `/search` FTS5 popup modal in `crusty-tui`. |
 
 ## Post-1.0 / Deferred Scope
 
