@@ -567,6 +567,15 @@ pub struct PaneAreas {
     pub nicklist: Option<(u16, u16, u16, u16)>,
 }
 
+/// State for the interactive FTS5 `/search` popup modal.
+#[derive(Debug, Clone)]
+pub struct SearchModalState {
+    pub query: String,
+    pub results: Vec<HistoryMessageDto>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
 /// Complete, pure, I/O-free state for the `crusty` TUI.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -577,6 +586,7 @@ pub struct AppState {
     pub active_buffer: Option<BufferId>,
     pub focused_pane: FocusedPane,
     pub pending_close: Option<BufferId>,
+    pub search_modal: Option<SearchModalState>,
     pub input: InputState,
     pub status_notice: Option<String>,
     /// Optional auto-clear deadline for transient status notices.
@@ -601,6 +611,7 @@ impl AppState {
             active_buffer: None,
             focused_pane: FocusedPane::Chat,
             pending_close: None,
+            search_modal: None,
             input: InputState::default(),
             status_notice: None,
             status_notice_expires_at: None,

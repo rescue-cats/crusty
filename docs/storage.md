@@ -26,7 +26,7 @@ depends_on: [architecture]
 
 - **Location:** Per-network SQLite databases under `$XDG_CONFIG_HOME/crusty/logs/<network>.db` (configurable via `storage.db_dir`; legacy single-file `storage.db_path` still supported).
 - **Pragmas:** `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`.
-- **Migrations:** Versioned SQL migrations embedded in binary (`0001_init.sql` through `0003_unique_msgid.sql` for replay deduplication), applied automatically on startup.
+- **Migrations:** Versioned SQL migrations embedded in binary (`0001_init.sql` through `0004_ignores.sql` for replay deduplication and persistent ignore rules), applied automatically on startup.
 
 ### Core Schema
 

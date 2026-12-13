@@ -2,13 +2,14 @@ use crusty_ipc::ConnectionPhaseDto;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::format::{find_url_ranges, parse_irc_text, style_urls};
 use crate::state::{
     AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane, PaneAreas,
+    SearchModalState,
 };
 use crate::theme::Theme;
 
@@ -95,6 +96,96 @@ pub fn draw_with_osc8(frame: &mut Frame<'_>, state: &AppState, theme: &Theme, en
             apply_osc8_hyperlinks(frame.buffer_mut(), inner);
         }
     }
+
+    if let Some(ref modal) = state.search_modal {
+        render_search_modal(
+            frame,
+            area,
+            modal,
+            state.utc_offset,
+            &state.layout.timestamp_format,
+            theme,
+        );
+    }
+}
+
+fn render_search_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &SearchModalState,
+    utc_offset: time::UtcOffset,
+    ts_format: &str,
+    theme: &Theme,
+) {
+    let popup_w = ((u32::from(area.width) * 80) / 100)
+        .max(36)
+        .min(u32::from(area.width.saturating_sub(2))) as u16;
+    let popup_h = ((u32::from(area.height) * 70) / 100)
+        .max(8)
+        .min(u32::from(area.height.saturating_sub(2))) as u16;
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(popup_w) / 2,
+        y: area.y + area.height.saturating_sub(popup_h) / 2,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup);
+
+    let title = format!(
+        " Search: '{}' ({} matches) ",
+        modal.query,
+        modal.results.len()
+    );
+    let block = Block::default()
+        .title(title)
+        .title_bottom(" ↑/↓ navigate · Enter jump to buffer · Esc close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    if let Some(ref err) = modal.error {
+        let p = Paragraph::new(format!("Search error: {err}"))
+            .style(Style::default().fg(theme.highlight))
+            .block(block);
+        frame.render_widget(p, popup);
+        return;
+    }
+
+    if modal.results.is_empty() {
+        let p = Paragraph::new("No matches found.")
+            .style(Style::default().fg(theme.system_fg))
+            .block(block);
+        frame.render_widget(p, popup);
+        return;
+    }
+
+    let items: Vec<ListItem<'_>> = modal
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let ts = format_ts_ms(m.ts_ms, ts_format, utc_offset);
+            let sender = m.sender_nick.as_deref().unwrap_or("*");
+            let text = format!("{ts} [{}/{}] <{sender}> {}", m.network, m.target, m.body);
+            let style = if i == modal.selected {
+                Style::default()
+                    .bg(theme.active_buffer_bg)
+                    .fg(theme.active_buffer_fg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            ListItem::new(Line::from(Span::styled(text, style)))
+        })
+        .collect();
+
+    let list = List::new(items).block(block);
+    let mut list_state = ListState::default();
+    list_state.select(Some(
+        modal.selected.min(modal.results.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(list, popup, &mut list_state);
 }
 
 fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -701,5 +792,46 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(osc8_dump.contains("\x1b]8;;https://rust-lang.org\x1b\\"));
+    }
+
+    #[test]
+    fn renders_interactive_search_modal_overlay() {
+        use crate::config::LayoutConfig;
+        use crusty_ipc::HistoryMessageDto;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut state = AppState::new(LayoutConfig::default());
+        state.ensure_network("libera");
+        state.search_modal = Some(SearchModalState {
+            query: "ratatui".into(),
+            results: vec![HistoryMessageDto {
+                id: 7,
+                network: "libera".into(),
+                target: "#rust".into(),
+                ts_ms: 0,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("alice".into()),
+                body: "ratatui modals are great".into(),
+                tags: Default::default(),
+                is_highlight: false,
+            }],
+            selected: 0,
+            error: None,
+        });
+        let theme = Theme::default();
+
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| draw(f, &state, &theme)).unwrap();
+        let dump: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(dump.contains("Search: 'ratatui' (1 matches)"));
+        assert!(dump.contains("ratatui modals are great"));
     }
 }

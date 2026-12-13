@@ -2,8 +2,8 @@ use async_trait::async_trait;
 
 use crate::error::StorageError;
 use crate::types::{
-    HistoryCursor, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StoredId, StoredMessage,
-    TargetSummary,
+    HistoryCursor, IgnoreRule, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StoredId,
+    StoredMessage, TargetSummary,
 };
 
 /// Primary structured persistence backend (default: SQLite + FTS5).
@@ -43,6 +43,12 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<Vec<TargetSummary>, StorageError>;
 
     async fn prune(&self, policy: &RetentionPolicy, now_ms: i64) -> Result<u64, StorageError>;
+
+    async fn add_ignore(&self, network: &str, pattern: &str) -> Result<IgnoreRule, StorageError>;
+
+    async fn remove_ignore(&self, network: &str, pattern: &str) -> Result<bool, StorageError>;
+
+    async fn list_ignores(&self, network: Option<&str>) -> Result<Vec<IgnoreRule>, StorageError>;
 }
 
 /// Pluggable append-only archival log sink (`PlainTextSink`, `JsonlSink`, etc.).

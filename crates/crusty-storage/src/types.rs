@@ -207,3 +207,11 @@ pub struct RetentionPolicy {
     /// Keep at most this many newest messages per target (`None` = unlimited).
     pub max_messages_per_target: Option<usize>,
 }
+
+/// Persistent per-network ignore rule stored in SQLite (`0004_ignores.sql`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRule {
+    pub network: String,
+    pub pattern: String,
+    pub created_at_ms: i64,
+}

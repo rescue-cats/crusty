@@ -25,7 +25,9 @@ pub use config::{
 pub use ctl::CtlCommand;
 pub use error::TuiError;
 pub use notify::Notifier;
-pub use state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane};
+pub use state::{
+    AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane, SearchModalState,
+};
 pub use theme::Theme;
 
 /// Returns TUI client metadata summary.

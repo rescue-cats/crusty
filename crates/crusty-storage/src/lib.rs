@@ -11,6 +11,6 @@ pub use sink::{sanitize_path_segment, JsonlSink, PlainTextSink};
 pub use sqlite::{SqliteStorage, SCHEMA_VERSION};
 pub use traits::{LogSink, StorageBackend};
 pub use types::{
-    HistoryCursor, MessageKind, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StoredId,
-    StoredMessage, TargetKind, TargetSummary,
+    HistoryCursor, IgnoreRule, MessageKind, NewMessage, ReadMarker, RetentionPolicy, SearchFilter,
+    StoredId, StoredMessage, TargetKind, TargetSummary,
 };

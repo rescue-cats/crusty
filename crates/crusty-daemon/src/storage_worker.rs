@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crusty_storage::{
-    HistoryCursor, LogSink, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StorageBackend,
-    StoredMessage, TargetSummary,
+    HistoryCursor, IgnoreRule, LogSink, NewMessage, ReadMarker, RetentionPolicy, SearchFilter,
+    StorageBackend, StoredMessage, TargetSummary,
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -24,6 +25,7 @@ enum WorkerCmd {
 pub struct StorageWorkerHandle {
     backend: Arc<dyn StorageBackend>,
     sinks: Arc<RwLock<Vec<Arc<dyn LogSink>>>>,
+    ignores: Arc<RwLock<HashMap<String, Vec<String>>>>,
     tx: mpsc::Sender<WorkerCmd>,
 }
 
@@ -84,7 +86,12 @@ impl StorageWorker {
             });
 
         Self {
-            handle: StorageWorkerHandle { backend, sinks, tx },
+            handle: StorageWorkerHandle {
+                backend,
+                sinks,
+                ignores: Arc::new(RwLock::new(HashMap::new())),
+                tx,
+            },
             join,
             prune_join,
         }
@@ -201,6 +208,148 @@ impl StorageWorkerHandle {
             .await
             .map_err(DaemonError::Storage)
     }
+
+    pub async fn add_ignore(
+        &self,
+        network: &str,
+        pattern: &str,
+    ) -> Result<IgnoreRule, DaemonError> {
+        let rule = self
+            .backend
+            .add_ignore(network, pattern)
+            .await
+            .map_err(DaemonError::Storage)?;
+        let fresh = self
+            .backend
+            .list_ignores(Some(network))
+            .await
+            .map_err(DaemonError::Storage)?;
+        let patterns = fresh.into_iter().map(|r| r.pattern).collect();
+        self.ignores
+            .write()
+            .await
+            .insert(network.to_string(), patterns);
+        Ok(rule)
+    }
+
+    pub async fn remove_ignore(&self, network: &str, pattern: &str) -> Result<bool, DaemonError> {
+        let removed = self
+            .backend
+            .remove_ignore(network, pattern)
+            .await
+            .map_err(DaemonError::Storage)?;
+        if removed {
+            let fresh = self
+                .backend
+                .list_ignores(Some(network))
+                .await
+                .map_err(DaemonError::Storage)?;
+            let patterns = fresh.into_iter().map(|r| r.pattern).collect();
+            self.ignores
+                .write()
+                .await
+                .insert(network.to_string(), patterns);
+        }
+        Ok(removed)
+    }
+
+    pub async fn list_ignores(
+        &self,
+        network: Option<&str>,
+    ) -> Result<Vec<IgnoreRule>, DaemonError> {
+        self.backend
+            .list_ignores(network)
+            .await
+            .map_err(DaemonError::Storage)
+    }
+
+    /// Returns `true` if `sender_nick` or `sender_mask` matches any active ignore rule
+    /// for `network`. Uses an in-memory cache populated lazily from SQLite.
+    pub async fn is_ignored(
+        &self,
+        network: &str,
+        sender_nick: Option<&str>,
+        sender_mask: Option<&str>,
+    ) -> bool {
+        if sender_nick.is_none() && sender_mask.is_none() {
+            return false;
+        }
+        {
+            let guard = self.ignores.read().await;
+            if let Some(patterns) = guard.get(network) {
+                return patterns
+                    .iter()
+                    .any(|p| ignore_pattern_matches(p, sender_nick, sender_mask));
+            }
+        }
+        let patterns: Vec<String> = self
+            .backend
+            .list_ignores(Some(network))
+            .await
+            .map(|rows| rows.into_iter().map(|r| r.pattern).collect())
+            .unwrap_or_default();
+        let matched = patterns
+            .iter()
+            .any(|p| ignore_pattern_matches(p, sender_nick, sender_mask));
+        self.ignores
+            .write()
+            .await
+            .insert(network.to_string(), patterns);
+        matched
+    }
+}
+
+/// Case-insensitive wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
+///
+/// If `pattern` contains `!` or `@`, matches against `sender_mask` (`nick!user@host`);
+/// otherwise matches against `sender_nick` (or `sender_mask` if `sender_nick` is absent).
+#[must_use]
+pub fn ignore_pattern_matches(
+    pattern: &str,
+    sender_nick: Option<&str>,
+    sender_mask: Option<&str>,
+) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    let candidate = if pat.contains('!') || pat.contains('@') {
+        sender_mask.or(sender_nick)
+    } else {
+        sender_nick.or(sender_mask)
+    };
+    let Some(text) = candidate else {
+        return false;
+    };
+    wildcard_eq_ignore_ascii_case(pat, text)
+}
+
+fn wildcard_eq_ignore_ascii_case(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 async fn run_worker_loop(
@@ -314,4 +463,39 @@ async fn flush_batch(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignore_pattern_matches_nick_and_hostmask_wildcards() {
+        assert!(ignore_pattern_matches(
+            "spambot",
+            Some("SpamBot"),
+            Some("SpamBot!u@host.org")
+        ));
+        assert!(ignore_pattern_matches(
+            "spam*",
+            Some("Spammer99"),
+            Some("Spammer99!u@host.org")
+        ));
+        assert!(ignore_pattern_matches(
+            "*!*@*.evil.net",
+            Some("bob"),
+            Some("bob!user@sub.evil.net")
+        ));
+        assert!(ignore_pattern_matches(
+            "b?b",
+            Some("Bob"),
+            Some("Bob!u@good.net")
+        ));
+        assert!(!ignore_pattern_matches(
+            "*!*@*.evil.net",
+            Some("bob"),
+            Some("bob!user@good.net")
+        ));
+        assert!(!ignore_pattern_matches("alice", Some("bob"), None));
+    }
 }
