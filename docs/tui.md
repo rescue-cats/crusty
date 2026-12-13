@@ -2,7 +2,7 @@
 id: tui
 title: Default TUI Specification (crusty-tui)
 summary: Ratatui + Crossterm 3-pane IRC interface, command parser, TOML themes/keybindings, and standalone auto-spawn UX.
-status: draft
+status: active
 scope: [crusty-tui]
 depends_on: [architecture, ipc-protocol, config]
 ---
@@ -41,7 +41,7 @@ depends_on: [architecture, ipc-protocol, config]
 
 ## Slash Commands & Completion
 
-- Core commands: `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/mode`, `/kick`, `/ban`, `/raw`, `/connect`, `/disconnect`, `/history`, `/search`, `/help`, `/clear`, `/detach`, `/quit`.
+- Core commands: `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/motd`, `/mode`, `/kick`, `/ban`, `/raw`, `/connect`, `/disconnect`, `/history`, `/search`, `/help`, `/clear`, `/detach`, `/quit`.
 - Tab completion for: commands, nicks in active buffer (recency-weighted), joined channel names.
 - Input history (`Up`/`Down`, persisted in memory or optional state file).
 
@@ -51,7 +51,7 @@ depends_on: [architecture, ipc-protocol, config]
   - Color palette & semantic theme roles (timestamps, nick palette, highlights, borders, status bar, unread divider).
   - Pane visibility, widths, timestamp format, nick alignment/truncation.
   - Full keybinding map (default Emacs/readline editing + optional Vim-like navigation preset).
-- **Architecture for Future Scripting (ADR-0001):**
+- **Clean UI Boundaries:**
   - Route all keyboard/UI input through an `Action` enum (`Action::NextBuffer`, `Action::ToggleNicklist`, `Action::RunCommand(...)`) rather than hardcoding keys in widgets.
   - Register slash commands in a dynamic `CommandRegistry` map.
   - Keep rendering pure (`fn draw(frame, &AppState, &Theme)`).

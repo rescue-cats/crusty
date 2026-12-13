@@ -340,14 +340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crusty-bouncer"
-version = "0.1.0"
-dependencies = [
- "crusty-core",
- "crusty-storage",
-]
-
-[[package]]
 name = "crusty-core"
 version = "0.1.0"
 dependencies = [
@@ -374,7 +366,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
- "crusty-bouncer",
  "crusty-core",
  "crusty-ipc",
  "crusty-storage",

@@ -2,7 +2,7 @@
 id: config
 title: Configuration, XDG Paths, Secrets & CLI
 summary: Split TOML configuration (daemon.toml, tui.toml), XDG Base Directory layout, secret providers, and CLI flags.
-status: draft
+status: active
 scope: [crusty-daemon, crusty-tui]
 depends_on: [architecture]
 ---
@@ -24,7 +24,7 @@ Configuration is **strictly split** so headless hosts only need `daemon.toml` an
 
 ## Secret Providers (No Forced Plaintext)
 
-Any secret field (SASL password, NickServ password, IPC bearer token, bouncer password hash) accepts a tagged `SecretSource`:
+Any secret field (SASL password, NickServ password, IPC bearer token) accepts a tagged `SecretSource`:
 
 ```toml
 # Inline env var (recommended for containers/systemd)
@@ -70,13 +70,6 @@ db_dir = "$XDG_CONFIG_HOME/crusty/logs"
 flat_files = false            # enable plain-text / jsonl LogSink
 format = "text"               # "text" | "jsonl"
 dir = "$XDG_DATA_HOME/crusty/logs"
-
-[bouncer]
-enabled = false
-listen = "127.0.0.1:6697"
-# tls_cert = "..."
-# tls_key = "..."
-# users = { alice = { password_hash = { env = "BOUNCER_HASH" } } }
 
 [networks.libera]
 server = "irc.libera.chat"

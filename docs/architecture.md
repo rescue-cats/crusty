@@ -2,7 +2,7 @@
 id: architecture
 title: System Architecture & Crate Boundaries
 summary: Cargo workspace layout, crate dependency DAG, binary packaging, and hard decoupling invariants.
-status: draft
+status: active
 scope: [workspace, all]
 depends_on: []
 ---
@@ -12,9 +12,9 @@ depends_on: []
 ## High-Level Topology
 
 ```text
-  3rd-party IRC clients ──(IRCv3 TLS)──► [ crusty-bouncer ] ─┐
-  External bots / CLI   ──(NDJSON IPC)─► [ crusty-ipc     ] ─┼─► [ crusty-daemon (crustyd) ]
-  crusty-tui (crusty)   ──(NDJSON IPC)─► [ crusty-ipc     ] ─┘         │
+  External bots / CLI   ──(NDJSON IPC)─► [ crusty-ipc     ] ─┐
+  crusty-tui (crusty)   ──(NDJSON IPC)─► [ crusty-ipc     ] ─┼─► [ crusty-daemon (crustyd) ]
+  (Post-1.0 3rd-party)  ──(IRCv3 TLS)──► [ crusty-bouncer ] ─┘         │
                                                                  ┌─────┴──────┐
                                                                  ▼            ▼
                                                          [ crusty-core ] [ crusty-storage ]
@@ -30,9 +30,9 @@ depends_on: []
 | `crusty-core` | lib | Pure IRC/IRCv3 parser, serializer, state machines, TLS/SOCKS5 transport, SASL, CTCP, rate limiter. Zero storage or UI logic. |
 | `crusty-ipc` | lib | Wire types, JSON-RPC 2.0 NDJSON framing, transport abstractions (Unix socket, TLS TCP, in-memory channel). Zero IRC socket or UI logic. |
 | `crusty-storage` | lib | `StorageBackend` trait, SQLite + FTS5 implementation, `LogSink` trait + plain-text/JSONL flat-file writers. |
-| `crusty-bouncer` | lib | IRCv3 server listener for 3rd-party clients; maps client sessions to daemon event bus and `StorageBackend`. |
-| `crusty-daemon` | lib + bin (`crustyd`) | Headless runtime: loads `daemon.toml`, owns network tasks, event bus, IPC server, storage/log sinks, optional bouncer listener. |
+| `crusty-daemon` | lib + bin (`crustyd`) | Headless runtime: loads `daemon.toml`, owns network tasks, event bus, IPC server, storage/log sinks. |
 | `crusty-tui` | lib + bin (`crusty`) | `ratatui` + `crossterm` UI + CLI control subcommands (`ctl`, `attach`). Connects strictly via `crusty-ipc`; can auto-spawn local ephemeral `crustyd`. |
+| `crusty-bouncer` | *(deferred post-1.0)* | Future IRCv3 server listener for 3rd-party IRC clients (not in workspace until post-1.0; `crustyd` + `crusty-ipc` already provides native bouncer persistence for `crusty` clients). |
 
 ## Dependency DAG (Strict Rules)
 
@@ -40,8 +40,7 @@ depends_on: []
 crusty-core    ──► (no internal deps)
 crusty-ipc     ──► (no internal deps; owns shared DTOs)
 crusty-storage ──► (no internal deps; or minimal shared domain types)
-crusty-bouncer ──► crusty-core, crusty-storage
-crusty-daemon  ──► crusty-core, crusty-ipc, crusty-storage, crusty-bouncer
+crusty-daemon  ──► crusty-core, crusty-ipc, crusty-storage
 crusty-tui     ──► crusty-ipc   (ONLY internal dep!)
 ```
 

@@ -1,8 +1,8 @@
 ---
 id: roadmap
 title: Phased Implementation Roadmap
-summary: Incremental build milestones (M0–M6) with clear acceptance criteria and deferred scope boundaries.
-status: draft
+summary: Completed milestones (M0–M4 + IPC Bot SDK), active pre-0.1.0 milestones (M5–M6), and post-1.0 deferred scope.
+status: active
 scope: [all]
 depends_on: [architecture]
 ---
@@ -11,18 +11,31 @@ depends_on: [architecture]
 
 Build bottom-up along the crate dependency DAG so every layer is independently testable.
 
-## Milestones
+## Completed Milestones
 
-| Milestone | Crates | Deliverable & Exit Criteria |
+| Milestone | Crates / Areas | Status | Delivered |
+| :--- | :--- | :--- | :--- |
+| **M0: Workspace & CI** | Workspace root, `Dockerfile`, `.dockerignore`, CI | **Done** | Cargo workspace, strict crate-boundary audit (`scripts/check-boundaries.sh`), release-only Docker multi-stage build/test/e2e targets, `cargo-deny`. |
+| **M1: Core IRC Engine** | `crusty-core` | **Done** | RFC 1459 + IRCv3 parser/serializer, `rustls` TLS (WebPKI + pinned SHA-256 + mTLS) & SOCKS5 transport, `CAP LS 302`, SASL (`PLAIN`/`EXTERNAL`/`SCRAM-SHA-256`), `ISUPPORT`, CTCP, flood queue, reconnect backoff, keepalive watchdog with suspend/resume wall-clock detection, pure state machine. |
+| **M2: Storage & IPC** | `crusty-storage`, `crusty-ipc` | **Done** | Per-network WAL SQLite + FTS5 schema & migrations (including `msgid` replay deduplication), `StorageBackend` trait, `PlainTextSink` & `JsonlSink`, NDJSON JSON-RPC 2.0 framing, Unix/TLS 1.3/in-memory transports, versioned DTOs (`protocol_version = "1.1"`). |
+| **M3: Headless Daemon** | `crusty-daemon` (`crustyd`) | **Done** | `daemon.toml` + secret providers (`env`/`file`/`command`), `NetworkManager`, `EventBus`, `StorageWorker`, `IpcServer` (with scoped `[[ipc.clients]]` RBAC), hot reload (`SIGHUP`), graceful shutdown, `--ephemeral` mode. |
+| **M4: Default TUI & CLI** | `crusty-tui` (`crusty`) | **Done** | 3-pane `ratatui` UI, slash commands, tab completion, lazy scrollback pagination, `tui.toml` themes & keybindings, standalone auto-spawn of `crustyd`, remote TLS 1.3 attach, `crusty ctl` subcommands. |
+| **IPC Bot SDK (1.1)** | `crusty-ipc`, `crusty-daemon`, `sdk/python/` | **Done** | Scoped bot roles (`admin`/`bot`/`readonly`), `network.info` / `channel.info` / `channel.topic` / `channel.kick` / `channel.mode`, zero-dep Python 3 SDK (`CrustyClient`, `Bot`, guards, containerized unit + live integration tests). |
+
+## Active Milestones
+
+| Milestone | Scope | Deliverable & Exit Criteria |
 | :--- | :--- | :--- |
-| **M0: Workspace & CI** | Workspace root, `Dockerfile`, `.dockerignore` | Cargo workspace with all 6 crate stubs, boundary lint/checks (`cargo tree` confirms `crusty-tui` has zero core/storage/daemon deps), Docker multi-stage build & test targets. |
-| **M1: Core IRC Engine** | `crusty-core` | RFC 1459 + IRCv3 parser/serializer (unit-tested with fuzz/corpus fixtures), `rustls` TLS + SOCKS5 transport, `CAP LS 302` negotiation, SASL (`PLAIN`/`EXTERNAL`/`SCRAM-SHA-256`), `ISUPPORT`, CTCP, reconnect backoff, flood-controlled send queue, pure state machine. |
-| **M2: Storage & IPC** | `crusty-storage`, `crusty-ipc` | SQLite + FTS5 schema & migrations, `StorageBackend` trait, `PlainTextSink` & `JsonlSink`, NDJSON JSON-RPC 2.0 framing, Unix/TLS/in-memory transports, full DTO contract + round-trip tests. |
-| **M3: Headless Daemon** | `crusty-daemon` (`crustyd`) | `daemon.toml` + secret providers, `NetworkManager`, `EventBus`, `StorageWorker`, `IpcServer`, hot reload (`SIGHUP`), graceful shutdown, `--ephemeral` mode. Verified headless logger + external bot script over Unix socket. |
-| **M4: Default TUI & CLI** | `crusty-tui` (`crusty`) | 3-pane `ratatui` UI, slash commands, tab completion, scrollback pagination, `tui.toml` themes & keybindings, standalone auto-spawn of `crustyd`, remote TLS attach, `crusty ctl` subcommands. |
-| **M5: IRCv3 Bouncer** | `crusty-bouncer`, `crusty-daemon` | TLS IRCv3 server listener, Argon2id auth, `<user>/<network>` routing, multi-client `echo-message` sync, `CHATHISTORY` backed by SQLite, `draft/read-marker` sync across TUI + 3rd-party clients (tested against WeeChat/Halloy/Irssi). |
-| **M6: Post-Core Extensions** | TBD | Deferred features: embedded runtime scripting (ADR-0001), DCC file transfers/chat, E2EE (OTR/FiSH), `soju.im/bouncer-networks`, STS cache. |
+| **M5: Connection & Resume Resilience** | `crusty-core`, `crusty-daemon`, `crusty-tui` | Linux OS wake-up detection (`CLOCK_BOOTTIME` `timerfd` or `systemd-logind` `PrepareForSleep`) for immediate probe/reconnect on resume; `crusty-tui` automatic reconnect & state resync when a remote `crustyd` TLS IPC link drops. |
+| **M6: `v0.1.0` Release Readiness** | Packaging, docs, release CI | Remote `crustyd` deployment templates (`systemd` unit, `docker-compose.yml`, TLS setup guide), verified native multi-arch binary + GHCR OCI release pipeline, cut `v0.1.0`. |
+
+## Post-1.0 / Deferred Scope
+
+- **`crusty-bouncer`:** Optional IRCv3 server listener inside `crustyd` for 3rd-party/mobile IRC clients (see [bouncer.md](bouncer.md); `crustyd` + `crusty-ipc` already covers native bouncer persistence for `crusty` clients).
+- **DCC** file transfers and direct chat.
+- **Client-to-client E2EE** (OTR / FiSH).
+- **STS** (Strict Transport Security) cache persistence.
 
 ## Verification Strategy
 
-See [testing.md](testing.md) for the full test pyramid (unit, `proptest`/fuzz, mock IRCd, `insta` TUI snapshots, Dockerized Ergo E2E) and strict containerized release-only PR gates (`fmt`, `clippy --release -D warnings`, `cargo test --release`, crate-boundary `cargo tree` audit, `cargo-deny`).
+See [testing.md](testing.md) for the full test pyramid (unit, `proptest`, mock IRCd, `insta` TUI snapshots, Python SDK unit + live integration, Dockerized Ergo E2E) and strict containerized release-only PR gates (`fmt`, `clippy --release -D warnings`, `cargo test --release`, crate-boundary `cargo tree` audit, `cargo-deny`).

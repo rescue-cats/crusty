@@ -38,12 +38,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/crusty-core/Cargo.toml crates/crusty-core/Cargo.toml
 COPY crates/crusty-ipc/Cargo.toml crates/crusty-ipc/Cargo.toml
 COPY crates/crusty-storage/Cargo.toml crates/crusty-storage/Cargo.toml
-COPY crates/crusty-bouncer/Cargo.toml crates/crusty-bouncer/Cargo.toml
 COPY crates/crusty-daemon/Cargo.toml crates/crusty-daemon/Cargo.toml
 COPY crates/crusty-tui/Cargo.toml crates/crusty-tui/Cargo.toml
 
 RUN set -eu; \
-    for c in crusty-core crusty-ipc crusty-storage crusty-bouncer crusty-daemon crusty-tui; do \
+    for c in crusty-core crusty-ipc crusty-storage crusty-daemon crusty-tui; do \
         mkdir -p "crates/$c/src"; \
         echo "" > "crates/$c/src/lib.rs"; \
     done; \

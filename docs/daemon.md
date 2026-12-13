@@ -2,7 +2,7 @@
 id: daemon
 title: Background Daemon Specification (crustyd)
 summary: Headless daemon lifecycle, network manager, internal event bus, and headless modes (logger, bouncer, bot host).
-status: draft
+status: active
 scope: [crusty-daemon]
 depends_on: [architecture, protocol-irc, ipc-protocol, storage]
 ---
@@ -19,8 +19,7 @@ crustyd
  ├── NetworkManager    (1 Tokio task per IRC network; owns crusty-core state + send queue)
  ├── EventBus          (tokio::sync::broadcast<DaemonEvent>; fan-out to all consumers)
  ├── StorageWorker     (subscribes to EventBus -> SQLite + optional flat-file LogSinks)
- ├── IpcServer         (Unix socket + optional TLS TCP; serves TUI, CLI, external bots)
- └── BouncerServer     (optional crusty-bouncer IRCv3 listener for 3rd-party clients)
+ └── IpcServer         (Unix socket + optional TLS 1.3 TCP; serves TUI, CLI, external bots)
 ```
 
 ## Headless Execution Modes
@@ -30,7 +29,7 @@ crustyd
 | Use Case | Enabled Subsystems | Behavior |
 | :--- | :--- | :--- |
 | **Logger** | `NetworkManager` + `StorageWorker` (SQLite and/or flat-file `LogSink`) | Connects headless, auto-joins channels, persists messages; IPC & bouncer optional. |
-| **Bouncer** | `NetworkManager` + `StorageWorker` + `BouncerServer` (+ `IpcServer`) | Persists connections, replays history to 3rd-party IRC clients and `crusty-tui`. |
+| **Remote Bouncer (Native)** | `NetworkManager` + `StorageWorker` + `IpcServer` (TLS 1.3 TCP) | Persists connections 24/7 on an always-on host; remote `crusty` TUI/CLI attaches over TLS IPC and syncs history & read markers. |
 | **Bot Host** | `NetworkManager` + `IpcServer` (+ optional `StorageWorker`) | Exposes filtered `crusty-ipc` event stream + RPC send API to external bot processes (Python, Go, Rust, JS, shell). |
 | **Ephemeral Standalone** | Spawned by `crusty` with `--ephemeral --socket <path>` | Auto-exits cleanly after last IPC client disconnects (configurable grace timeout). |
 
@@ -44,7 +43,7 @@ crustyd
 
 - Every normalized IRC event, state change, and read-marker update is published as a `DaemonEvent` on the internal `EventBus`.
 - **Ordering guarantee:** Storage persistence MUST process events in per-network arrival order before assigning canonical storage IDs.
-- **Future Scripting Hook Point (ADR-0001):** Keep a clean `EventConsumer` / `CommandHandler` trait boundary inside `crustyd` so an embedded bot runtime can attach to the same `EventBus` and `CommandRouter` later without refactoring `NetworkManager`.
+- **In-Process Extension Traits:** `EventConsumer` and `CommandHandler` traits remain available inside `crustyd` for future in-process modules (such as post-1.0 `crusty-bouncer`). External bots and automation integrate strictly over `crusty-ipc` (see [ADR-0002](adr/0002-ipc-bot-sdk.md)).
 
 ## Highlight & Mention Detection
 

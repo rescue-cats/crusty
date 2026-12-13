@@ -147,12 +147,6 @@ impl DaemonRuntime {
         let resolved_clients =
             resolve_ipc_clients(&config.ipc.clients, config.allow_plaintext_secrets).await?;
 
-        if config.bouncer.enabled {
-            tracing::warn!(
-                "bouncer.enabled = true in daemon.toml, but IRCv3 bouncer listener is not yet implemented (scheduled for M5)"
-            );
-        }
-
         let (control_tx, control_rx) = mpsc::channel(32);
         let ctx = Arc::new(IpcServerContext::new(
             event_bus,
@@ -399,7 +393,6 @@ impl DaemonRuntime {
         *self.ctx.require_token_on_unix.write().await = new_cfg.ipc.require_token_on_unix;
         *self.ctx.clients.write().await = new_clients;
         *self.ctx.allow_raw_commands.write().await = new_cfg.ipc.allow_raw_commands;
-        *self.ctx.bouncer_enabled.write().await = new_cfg.bouncer.enabled;
 
         self.ctx
             .networks

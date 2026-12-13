@@ -2,7 +2,7 @@
 id: agents
 title: Crusty Agent Guide
 summary: Entrypoint for AI agents working on crusty — project overview, hard invariants, and documentation router.
-status: draft
+status: active
 scope: [all]
 depends_on: [index]
 ---
@@ -10,7 +10,7 @@ depends_on: [index]
 # Crusty — AI Agent Guide
 
 **Crusty** is a modular, full-featured Rust IRC client with a strict client/daemon split:
-- `crustyd`: headless background daemon (IRC connections, logging, IRCv3 bouncer, bot/IPC host; zero TUI deps).
+- `crustyd`: headless background daemon (IRC connections, SQLite + flat-file logging, IPC/bot host; zero TUI deps).
 - `crusty`: default TUI (`ratatui` + `crossterm`) and CLI control client; connects to `crustyd` over `crusty-ipc` (auto-spawns local ephemeral `crustyd` when run standalone).
 
 ## Non-Negotiable Invariants
@@ -32,7 +32,7 @@ Read [docs/index.md](docs/index.md) or load the exact spec for your task:
 | IRC / IRCv3 wire parser, caps, reconnect, CTCP | [docs/protocol-irc.md](docs/protocol-irc.md) |
 | IPC transport, JSON-RPC methods, event stream | [docs/ipc-protocol.md](docs/ipc-protocol.md) |
 | Daemon lifecycle, connection manager, bots, event bus | [docs/daemon.md](docs/daemon.md) |
-| IRCv3 bouncer listener for 3rd-party clients | [docs/bouncer.md](docs/bouncer.md) |
+| IRCv3 bouncer listener for 3rd-party clients *(deferred post-1.0)* | [docs/bouncer.md](docs/bouncer.md) |
 | SQLite + FTS5 schema, `StorageBackend`, flat-file `LogSink` | [docs/storage.md](docs/storage.md) |
 | TUI layout, commands, keybindings, themes, standalone UX | [docs/tui.md](docs/tui.md) |
 | XDG paths, `daemon.toml`, `tui.toml`, secret providers, CLI | [docs/config.md](docs/config.md) |

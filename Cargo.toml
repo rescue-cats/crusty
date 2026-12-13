@@ -4,7 +4,6 @@ members = [
     "crates/crusty-core",
     "crates/crusty-ipc",
     "crates/crusty-storage",
-    "crates/crusty-bouncer",
     "crates/crusty-daemon",
     "crates/crusty-tui",
 ]

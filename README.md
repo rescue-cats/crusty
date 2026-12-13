@@ -1,14 +1,15 @@
 # Crusty
 
 Modular Rust IRC client with a strict client/daemon split:
-- **`crustyd`**: headless background daemon (IRC/IRCv3 connections, SQLite + FTS5 history, flat-file logging, IPC host).
-- **`crusty`**: `ratatui` TUI & CLI control client (auto-spawns an ephemeral `crustyd` when run standalone).
+- **`crustyd`**: headless background daemon (IRC/IRCv3 connections, per-network SQLite + FTS5 history, flat-file logging, IPC & bot host; zero TUI deps).
+- **`crusty`**: `ratatui` TUI & CLI control client (`ctl`, `attach`). Connects strictly over `crusty-ipc` and auto-spawns a local ephemeral `crustyd` when run standalone.
+- **`sdk/python/`**: official zero-dependency Python 3 SDK for external bots and automation over `crusty-ipc`.
 
 ## Build Locally (Docker, Release-Only)
 
 All builds and tests run inside Docker containers in release mode (`--release`). No local Rust toolchain is required.
 
-Extract static `crusty` and `crustyd` binaries into `./dist`:
+Extract static musl `crusty` and `crustyd` binaries into `./dist`:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build --target artifacts --output type=local,dest=./dist .
@@ -40,7 +41,7 @@ channels = ["#rust"]
 
 > Secrets use `{ env = "..." }`, `{ file = "..." }`, or `{ command = [...] }`. Plaintext strings are rejected unless `allow_plaintext_secrets = true` is explicitly set at the top of `daemon.toml`.
 
-History is persisted on disk as one WAL-mode SQLite database per network under `~/.config/crusty/logs/` (`<network>.db`, `<network>.db-wal`, `<network>.db-shm`, respecting `$XDG_CONFIG_HOME` or `[storage] db_dir`).
+History is persisted on disk as one WAL-mode SQLite database per network under `~/.config/crusty/logs/` (`<network>.db`, respecting `$XDG_CONFIG_HOME` or `[storage] db_dir`).
 
 ## Run Locally
 
@@ -50,11 +51,41 @@ History is persisted on disk as one WAL-mode SQLite database per network under `
 PATH="$PWD/dist:$PATH" ./dist/crusty
 ```
 
-**Persistent daemon + TUI** (keeps connections alive after `/detach` or closing the TUI):
+**Persistent local daemon + TUI** (keeps connections alive after `/detach` or closing the TUI):
 
 ```bash
 ./dist/crustyd &
 ./dist/crusty
+```
+
+**CLI control (`crusty ctl`):**
+
+```bash
+./dist/crusty ctl status
+./dist/crusty ctl send libera '#rust' 'hello from cli'
+./dist/crusty ctl reload
+```
+
+## Remote Always-On `crustyd` (TLS 1.3 Bouncer Mode)
+
+Run `crustyd` 24/7 on a VPS/server/NAS so your laptop can sleep without dropping IRC connections.
+
+**Server (`daemon.toml`):**
+```toml
+[ipc]
+tls_listen = "0.0.0.0:6699"
+tls_cert = "/path/to/fullchain.pem"
+tls_key = "/path/to/privkey.pem"
+auth_token = { file = "/path/to/ipc.token" }
+```
+
+**Client (`~/.config/crusty/tui.toml`):**
+```toml
+[connection]
+endpoint = "tls://irc.example.com:6699"
+token = { file = "~/.config/crusty/ipc.token" }
+# Optional: pin SHA-256 fingerprint for self-signed certs
+# tls_pinned_sha256 = ["<64-hex-sha256>"]
 ```
 
 **Headless Docker runtime (`crustyd` only):**
@@ -67,7 +98,20 @@ docker run --rm -it \
   crusty-daemon:local
 ```
 
-## Quick Reference
+## Bots & Automation (`sdk/python/`)
+
+External bots connect over `crusty-ipc` using least-privilege `[[ipc.clients]]` tokens (see [docs/bots.md](docs/bots.md) and [sdk/python/README.md](sdk/python/README.md)):
+
+```bash
+# Offline Python SDK unit tests
+DOCKER_BUILDKIT=1 docker build --target test -f sdk/python/Dockerfile sdk/python
+
+# Live integration tests against static release crustyd
+DOCKER_BUILDKIT=1 docker build --target artifacts -t crusty-artifacts:local .
+DOCKER_BUILDKIT=1 docker build --target integration -f sdk/python/Dockerfile sdk/python
+```
+
+## TUI Quick Reference
 
 - **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/motd [server]`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/clear`, `/connect`, `/disconnect`, `/detach`, `/quit`
 - **Keys:** `Alt+Left`/`Alt+Right` (switch panes), `Up`/`Down` + `Enter` in nicklist (open DM) or server buffer (collapse/expand network), `Ctrl+N`/`Ctrl+P` (next/prev buffer), `Alt+A` (jump to next unread/mention), `Ctrl+X` then `Ctrl+Y` (close channel/DM), `Ctrl+L` (mark read), `PageUp`/`PageDown` (scroll & lazy-load history), `Tab`/`Shift+Tab` (cycle completions)
@@ -83,4 +127,4 @@ DOCKER_BUILDKIT=1 docker build --target e2e -t crusty-e2e:local .
 docker run --rm --network host -e ERGO_ADDR=127.0.0.1:6667 crusty-e2e:local
 ```
 
-See [docs/index.md](docs/index.md) for architecture, protocol, IPC, storage, and configuration specs.
+See [docs/index.md](docs/index.md) for architecture, protocol, IPC, storage, bot SDK, configuration, and roadmap specs.

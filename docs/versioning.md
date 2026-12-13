@@ -2,7 +2,7 @@
 id: versioning
 title: Code Versioning, Git Workflow & Release Strategy
 summary: Trunk-based Git flow, Conventional Commits, unified workspace SemVer, IPC/DB compatibility policies, and tag-driven releases.
-status: draft
+status: active
 scope: [all, workspace]
 depends_on: [architecture, ipc-protocol, storage, testing]
 ---
@@ -20,7 +20,7 @@ depends_on: [architecture, ipc-protocol, storage, testing]
 Format: `<type>(<scope>): <imperative summary>` (add `!` or `BREAKING CHANGE:` footer for breaking changes).
 
 - **Types:** `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
-- **Scopes:** Match workspace crates or domains: `core`, `ipc`, `storage`, `bouncer`, `daemon`, `tui`, `config`, `docker`, `deps`, `release` (omit scope for repo-wide changes).
+- **Scopes:** Match workspace crates or domains: `core`, `ipc`, `storage`, `daemon`, `tui`, `sdk`, `config`, `docker`, `deps`, `release` (omit scope for repo-wide changes).
 - Examples:
   - `feat(core): negotiate IRCv3 chathistory and read-marker caps`
   - `fix(bouncer): preserve upstream msgid on echo-message fanout`
@@ -30,7 +30,7 @@ Format: `<type>(<scope>): <imperative summary>` (add `!` or `BREAKING CHANGE:` f
 
 ### 1. Workspace & Crate Versions (Unified SemVer)
 
-- All 6 workspace crates share a single `[workspace.package].version` in root `Cargo.toml`, starting at `0.1.0`.
+- All 5 workspace crates share a single `[workspace.package].version` in root `Cargo.toml`, starting at `0.1.0`.
 - **Pre-1.0 (`0.x.y`):** `MINOR` (`0.x.0`) may include breaking changes (documented in changelog); `PATCH` (`0.x.y`) is backwards-compatible fixes only.
 - **Post-1.0 (`X.Y.Z`):** Strict SemVer (`MAJOR` breaking, `MINOR` additive, `PATCH` fixes).
 
@@ -54,4 +54,4 @@ Releases are **tag-driven** (`vX.Y.Z` annotated Git tag on `main`):
 2. **Release Artifacts:**
    - Static Linux musl binaries (`crustyd`, `crusty`) for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` + `SHA256SUMS`.
    - Minimal multi-arch OCI image for `crustyd` (`linux/amd64`, `linux/arm64`, non-root `scratch`/distroless base) for headless logger/bouncer/bot deployment.
-3. **Verification:** Release workflow runs full test gates + E2E Ergo suite before publishing tags/artifacts.
+3. **Verification:** Release workflow runs full Rust test gates, Python SDK integration tests, and the E2E Ergo suite before publishing tags/artifacts.

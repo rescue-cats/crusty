@@ -12,13 +12,13 @@ use crate::error::DaemonError;
 /// Default capacity for the internal `EventBus` broadcast channel.
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;
 
-/// Extension hook point for future in-process consumers (e.g., M5 bouncer or M6 scripting per ADR-0001).
+/// Extension hook point for in-process `EventBus` consumers (e.g., future post-1.0 bouncer).
 #[async_trait]
 pub trait EventConsumer: Send + Sync {
     async fn on_event(&self, envelope: &EventEnvelope);
 }
 
-/// Extension hook point for future custom command handlers (ADR-0001).
+/// Extension hook point for custom in-process command handlers.
 #[async_trait]
 pub trait CommandHandler: Send + Sync {
     async fn handle_command(
