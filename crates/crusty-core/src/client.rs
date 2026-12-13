@@ -7,6 +7,7 @@ use crate::error::{CoreError, ProtocolError, TransportError};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const OUTBOUND_PROBE_STALE_THRESHOLD: Duration = Duration::from_secs(15);
 use crate::queue::{FloodConfig, Priority, QueuePoll, SendQueue};
 use crate::reconnect::{KeepaliveAction, KeepaliveConfig, KeepaliveWatchdog, ReconnectPolicy};
 use crate::state::{CoreEvent, IdentityConfig, NetworkState};
@@ -88,7 +89,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
             self.queue.push(msg, Priority::Control);
         }
 
+        let mut last_wall_activity = SystemTime::now();
+
         loop {
+            // Detect OS suspend/resume jumps where monotonic `Instant` froze while wall clock advanced.
+            if let Ok(wall_elapsed) = SystemTime::now().duration_since(last_wall_activity) {
+                if wall_elapsed >= self.keepalive.idle_timeout() {
+                    if let KeepaliveAction::SendPing(token) =
+                        self.keepalive.force_ping(Instant::now())
+                    {
+                        self.queue
+                            .push(Message::new("PING", vec![token]), Priority::Control);
+                    }
+                }
+            }
+
             // Drain any immediately ready outbound messages first.
             let next_send_sleep = match self.queue.poll_ready(Instant::now()) {
                 QueuePoll::Ready(msg) => {
@@ -112,7 +127,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                 read_res = self.reader.read_message() => {
                     match read_res? {
                         Some(msg) => {
+                            let is_server_error = msg.command.eq_ignore_ascii_case("ERROR");
                             let now = Instant::now();
+                            last_wall_activity = SystemTime::now();
                             self.keepalive.on_activity(now);
                             let utc = current_utc_timestamp();
                             let tr = self.state.handle_message(msg, now, &utc)?;
@@ -121,6 +138,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                                     self.keepalive.on_pong(tok, now);
                                 }
                                 let _ = event_tx.send(ev).await;
+                            }
+                            if is_server_error {
+                                let _ = event_tx.send(self.state.set_disconnected(true)).await;
+                                return Err(ProtocolError::ConnectionClosed.into());
                             }
                             for out in tr.outbound {
                                 self.queue.push_auto(out);
@@ -136,6 +157,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                     match maybe_cmd {
                         Some(SessionCommand::Send { message, priority }) => {
                             self.queue.push(message, priority);
+                            if priority != Priority::Control {
+                                if let KeepaliveAction::SendPing(token) = self
+                                    .keepalive
+                                    .probe_if_stale(Instant::now(), OUTBOUND_PROBE_STALE_THRESHOLD)
+                                {
+                                    self.queue
+                                        .push(Message::new("PING", vec![token]), Priority::Control);
+                                }
+                            }
                         }
                         Some(SessionCommand::Quit(reason)) => {
                             let quit_reason = reason.unwrap_or_else(|| "Leaving".into());

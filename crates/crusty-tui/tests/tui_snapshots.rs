@@ -894,3 +894,233 @@ fn prepend_history_deduplicates_topic_part_kick_and_msgid() {
     assert_eq!(buf.messages[1].id, Some(11));
     assert_eq!(buf.messages[2].id, Some(12));
 }
+
+#[test]
+fn reconnect_replay_and_raced_history_fetch_never_duplicate_or_reorder() {
+    let mut state = AppState::new(LayoutConfig::default());
+    let id = BufferId::new("brasirc", "#brasil");
+
+    // 23:41:52 live join + topic arrive first
+    let ts_join = 1_797_118_912_000_i64; // 23:41:52Z
+    let ts_replay_notice = ts_join + 1_000; // 23:41:53Z
+    let ts_old_1 = ts_join - 1_546_000; // 23:16:06Z
+    let ts_old_2 = ts_join - 1_508_000; // 23:16:44Z
+
+    state.apply_event(EventEnvelope {
+        seq: 1,
+        ts: "2026-12-12T23:41:52Z".into(),
+        event: IpcEvent::ChannelJoined {
+            network: "brasirc".into(),
+            channel: "#brasil".into(),
+            nick: "catz".into(),
+            sender_mask: None,
+            account: None,
+            is_self: true,
+        },
+    });
+    state.apply_event(EventEnvelope {
+        seq: 2,
+        ts: "2026-12-12T23:41:52Z".into(),
+        event: IpcEvent::ChannelTopic {
+            network: "brasirc".into(),
+            channel: "#brasil".into(),
+            topic: Some("Seja Bem-Vindo".into()),
+            set_by: None,
+        },
+    });
+
+    // Raced history.fetch returns older DB rows (including a pre-existing duplicate),
+    // join, topic, AND the 23:41:53 server replay notice before event_rx delivers it live.
+    let buf = state.buffers.get_mut(&id).unwrap();
+    buf.prepend_history(
+        vec![
+            crusty_ipc::HistoryMessageDto {
+                id: 1,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_old_1,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("Palomino".into()),
+                body: "De quanto a tua hd".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 2,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_old_2,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("hcarpediem".into()),
+                body: "3 tb".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 3,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_old_2,
+                msgid: None,
+                kind: "privmsg".into(),
+                sender_nick: Some("hcarpediem".into()),
+                body: "3 tb".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 4,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_join,
+                msgid: None,
+                kind: "join".into(),
+                sender_nick: Some("catz".into()),
+                body: "catz joined #brasil".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 5,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_join,
+                msgid: None,
+                kind: "topic".into(),
+                sender_nick: None,
+                body: "Seja Bem-Vindo".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+            crusty_ipc::HistoryMessageDto {
+                id: 6,
+                network: "brasirc".into(),
+                target: "#brasil".into(),
+                ts_ms: ts_replay_notice,
+                msgid: None,
+                kind: "notice".into(),
+                sender_nick: None,
+                body: "Replaying up to 10 lines of pre-join history".into(),
+                tags: BTreeMap::new(),
+                is_highlight: false,
+            },
+        ],
+        50,
+    );
+
+    // Now the raced live replay notice + server-time backdated replays arrive via event_rx
+    state.apply_event(EventEnvelope {
+        seq: 3,
+        ts: "2026-12-12T23:41:53Z".into(),
+        event: IpcEvent::MessageReceived {
+            network: "brasirc".into(),
+            target: "#brasil".into(),
+            sender: None,
+            sender_mask: None,
+            account: None,
+            kind: "notice".into(),
+            text: "Replaying up to 10 lines of pre-join history".into(),
+            msgid: None,
+            server_time: Some("2026-12-12T23:41:53Z".into()),
+            tags: BTreeMap::new(),
+            is_highlight: false,
+            is_echo: false,
+        },
+    });
+    state.apply_event(EventEnvelope {
+        seq: 4,
+        ts: "2026-12-12T23:41:53Z".into(),
+        event: IpcEvent::MessageReceived {
+            network: "brasirc".into(),
+            target: "#brasil".into(),
+            sender: Some("Palomino".into()),
+            sender_mask: None,
+            account: None,
+            kind: "privmsg".into(),
+            text: "De quanto a tua hd".into(),
+            msgid: None,
+            server_time: Some("2026-12-12T23:16:06Z".into()),
+            tags: BTreeMap::new(),
+            is_highlight: false,
+            is_echo: false,
+        },
+    });
+    state.apply_event(EventEnvelope {
+        seq: 5,
+        ts: "2026-12-12T23:41:53Z".into(),
+        event: IpcEvent::MessageReceived {
+            network: "brasirc".into(),
+            target: "#brasil".into(),
+            sender: Some("hcarpediem".into()),
+            sender_mask: None,
+            account: None,
+            kind: "privmsg".into(),
+            text: "3 tb".into(),
+            msgid: None,
+            server_time: Some("2026-12-12T23:16:44Z".into()),
+            tags: BTreeMap::new(),
+            is_highlight: false,
+            is_echo: false,
+        },
+    });
+
+    let texts: Vec<&str> = state.buffers[&id]
+        .messages
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "De quanto a tua hd",
+            "3 tb",
+            "catz joined #brasil",
+            "Topic: Seja Bem-Vindo",
+            "Replaying up to 10 lines of pre-join history",
+        ]
+    );
+}
+
+#[test]
+fn reconnecting_phase_surfaces_notice_in_active_channel_and_clears_on_reconnect() {
+    let mut state = AppState::new(LayoutConfig::default());
+    state.ensure_network("brasirc").phase = ConnectionPhaseDto::Registered;
+    let id = BufferId::new("brasirc", "#brasil");
+    state.ensure_buffer("brasirc", "#brasil");
+    state.select_buffer(id.clone());
+
+    state.apply_event(EventEnvelope {
+        seq: 1,
+        ts: "2026-12-12T23:41:00Z".into(),
+        event: IpcEvent::NetworkStateChanged {
+            network: "brasirc".into(),
+            phase: ConnectionPhaseDto::Reconnecting,
+            nick: "catz".into(),
+        },
+    });
+    assert!(state
+        .status_notice
+        .as_deref()
+        .is_some_and(|n| n.contains("reconnecting")));
+    assert!(state.buffers[&id]
+        .messages
+        .iter()
+        .any(|m| m.text.contains("Connection lost")));
+
+    state.apply_event(EventEnvelope {
+        seq: 2,
+        ts: "2026-12-12T23:41:05Z".into(),
+        event: IpcEvent::NetworkStateChanged {
+            network: "brasirc".into(),
+            phase: ConnectionPhaseDto::Registered,
+            nick: "catz".into(),
+        },
+    });
+    assert!(state.status_notice.is_none());
+    assert!(state.buffers[&id]
+        .messages
+        .iter()
+        .any(|m| m.text.contains("Reconnected")));
+}

@@ -3,6 +3,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
+const IPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 fn install_terminal_panic_hook() {
@@ -79,6 +80,10 @@ pub async fn run_interactive(
     terminal.clear()?;
 
     let mut term_events = EventStream::new();
+    let mut ipc_ping_interval = tokio::time::interval(IPC_KEEPALIVE_INTERVAL);
+    ipc_ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick at t=0.
+    ipc_ping_interval.tick().await;
 
     loop {
         terminal.draw(|frame| ui::draw(frame, &state, &theme))?;
@@ -139,6 +144,9 @@ pub async fn run_interactive(
                 if let Some(outcome) = maybe_hist {
                     apply_history_outcome(&mut state, outcome);
                 }
+            }
+            _ = ipc_ping_interval.tick() => {
+                client.call_raw(methods::SESSION_PING, json!({})).await?;
             }
             _ = async {
                 match state.status_notice_expires_at {
