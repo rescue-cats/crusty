@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use crusty_ipc::{
     methods, ChannelJoinParams, ChannelModeParams, ChannelPartParams, ChannelTopicParams,
-    HistorySearchParams, IgnoreAddParams, IgnoreRemoveParams, MessageActionParams,
-    MessageNoticeParams, MessageRawParams, MessageSendParams, NetworkConnectParams,
-    NetworkDisconnectParams, NetworkMotdParams, NickAwayParams, NickChangeParams, NickWhoisParams,
+    IgnoreAddParams, IgnoreRemoveParams, MessageActionParams, MessageNoticeParams,
+    MessageRawParams, MessageSendParams, NetworkConnectParams, NetworkDisconnectParams,
+    NetworkMotdParams, NickAwayParams, NickChangeParams, NickWhoisParams,
 };
 use serde_json::Value;
 
@@ -30,8 +30,8 @@ pub enum CommandOutcome {
     Detach,
     /// Quit TUI (`/quit`; shuts down ephemeral `crustyd`).
     Quit,
-    /// Execute a history search and open the interactive search modal.
-    Search(HistorySearchParams),
+    /// Open the interactive FTS5 search modal (optionally pre-populated with an initial query).
+    OpenSearch { initial_query: Option<String> },
     /// List active ignore rules for a network (`/ignore`).
     IgnoreList { network: String },
     /// Load older history messages for the active buffer (`/history [count]`).
@@ -138,8 +138,8 @@ impl CommandRegistry {
             ),
             (
                 "search",
-                "/search <query>",
-                "Full-text search message history (interactive modal)",
+                "/search [query]",
+                "Open interactive full-text history search (global or per-network)",
             ),
             (
                 "ignore",
@@ -571,19 +571,12 @@ impl CommandRegistry {
                 Ok(CommandOutcome::LoadHistory(count))
             }
             "search" => {
-                if rest.is_empty() {
-                    return Err(TuiError::Command("usage: /search <query>".into()));
-                }
-                let active = state.active_buffer.as_ref();
-                Ok(CommandOutcome::Search(HistorySearchParams {
-                    query: rest.to_string(),
-                    network: active.map(|id| id.network.clone()),
-                    target: active
-                        .filter(|id| !id.is_server())
-                        .map(|id| id.target.clone()),
-                    sender_nick: None,
-                    limit: 20,
-                }))
+                let initial_query = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+                Ok(CommandOutcome::OpenSearch { initial_query })
             }
             "help" => {
                 let topic = rest

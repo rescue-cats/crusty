@@ -3,6 +3,8 @@ use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime};
 
 const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
+const SEARCH_HIGHLIGHT_TTL: Duration = Duration::from_secs(4);
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const IPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const IPC_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,8 +39,8 @@ use crossterm::terminal::{
 use crusty_ipc::{
     methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
     ChannelPartParams, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
-    HistoryMarkReadParams, HistorySearchResult, IgnoreListParams, IgnoreListResult, IpcEvent,
-    MessageSendParams, NetworkListResult,
+    HistoryMarkReadParams, HistorySearchParams, HistorySearchResult, IgnoreListParams,
+    IgnoreListResult, IpcEvent, MessageSendParams, NetworkListResult,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -52,7 +54,9 @@ use crate::commands::{complete_next, complete_prev, CommandOutcome, CommandRegis
 use crate::config::{TuiConfig, XdgTuiPaths};
 use crate::error::TuiError;
 use crate::notify::Notifier;
-use crate::state::{AppState, BufferId, BufferKind, FocusedPane, SearchModalState};
+use crate::state::{
+    AppState, BufferId, BufferKind, FocusedPane, HighlightedMessage, SearchModalState, SearchScope,
+};
 use crate::theme::Theme;
 use crate::ui;
 
@@ -148,6 +152,7 @@ pub async fn run_interactive(
     let mut backoff = IpcReconnectBackoff::default();
     let mut reconnect_deadline: Option<Instant> = None;
     let mut notifier = Notifier::new(config.notifications.clone());
+    let mut last_click: Option<(Instant, u16, u16)> = None;
 
     // Install terminal restore guard & panic hook
     install_terminal_panic_hook();
@@ -176,7 +181,14 @@ pub async fn run_interactive(
 
     loop {
         let osc8 = state.layout.hyperlinks;
-        terminal.draw(|frame| ui::draw_with_osc8(frame, &state, &theme, osc8))?;
+        let mut osc8_urls = Vec::new();
+        terminal.draw(|frame| {
+            osc8_urls = ui::draw_with_osc8(frame, &state, &theme, osc8);
+        })?;
+        if !osc8_urls.is_empty() {
+            let mut stdout = io::stdout();
+            let _ = ui::write_osc8_overlay(&mut stdout, &osc8_urls);
+        }
 
         if state.should_quit || state.should_detach {
             if let Some(ref c) = client {
@@ -226,6 +238,7 @@ pub async fn run_interactive(
                             client.as_ref(),
                             &registry,
                             Some(&history_tx),
+                            &mut last_click,
                         )
                         .await;
                     }
@@ -414,14 +427,25 @@ pub async fn run_interactive(
                 }
             }
             _ = async {
-                match state.status_notice_expires_at {
+                let next_expiry = match (
+                    state.status_notice_expires_at,
+                    state.highlighted_message.as_ref().map(|h| h.expires_at),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                match next_expiry {
                     Some(deadline) => {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                state.clear_expired_notice(Instant::now());
+                let now = Instant::now();
+                state.clear_expired_notice(now);
+                state.clear_expired_highlight(now);
             }
         }
     }
@@ -892,28 +916,12 @@ async fn execute_input_line(
         Ok(CommandOutcome::Quit) => {
             state.should_quit = true;
         }
-        Ok(CommandOutcome::Search(params)) => {
-            let query = params.query.clone();
-            match client
-                .call::<_, HistorySearchResult>(methods::HISTORY_SEARCH, &params)
-                .await
-            {
-                Ok(res) => {
-                    state.search_modal = Some(SearchModalState {
-                        query,
-                        results: res.messages,
-                        selected: 0,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    state.search_modal = Some(SearchModalState {
-                        query,
-                        results: Vec::new(),
-                        selected: 0,
-                        error: Some(e.to_string()),
-                    });
-                }
+        Ok(CommandOutcome::OpenSearch { initial_query }) => {
+            let networks: Vec<String> = state.networks.keys().cloned().collect();
+            let q = initial_query.unwrap_or_default();
+            state.search_modal = Some(SearchModalState::new(q.clone(), networks));
+            if !q.trim().is_empty() {
+                execute_modal_search(client, state).await;
             }
         }
         Ok(CommandOutcome::IgnoreList { network }) => {
@@ -1370,6 +1378,147 @@ fn point_in_rect(col: u16, row: u16, rect: (u16, u16, u16, u16)) -> bool {
     col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
 }
 
+async fn execute_modal_search(client: &IpcClient, state: &mut AppState) {
+    let Some((query, scope)) = state
+        .search_modal
+        .as_ref()
+        .map(|m| (m.query.trim().to_string(), m.scope.clone()))
+    else {
+        return;
+    };
+    if query.is_empty() {
+        if let Some(ref mut modal) = state.search_modal {
+            modal.results.clear();
+            modal.selected = 0;
+            modal.error = None;
+            modal.last_executed_query = None;
+        }
+        return;
+    }
+
+    let search_res: Result<Vec<crusty_ipc::HistoryMessageDto>, TuiError> = match scope {
+        SearchScope::Global => client
+            .call::<_, HistorySearchResult>(
+                methods::HISTORY_SEARCH,
+                &HistorySearchParams {
+                    query: query.clone(),
+                    network: None,
+                    target: None,
+                    sender_nick: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .map(|r| r.messages),
+        SearchScope::Networks(nets) => {
+            let mut combined = Vec::new();
+            for net in nets {
+                match client
+                    .call::<_, HistorySearchResult>(
+                        methods::HISTORY_SEARCH,
+                        &HistorySearchParams {
+                            query: query.clone(),
+                            network: Some(net),
+                            target: None,
+                            sender_nick: None,
+                            limit: 50,
+                        },
+                    )
+                    .await
+                {
+                    Ok(res) => combined.extend(res.messages),
+                    Err(e) => {
+                        if let Some(ref mut modal) = state.search_modal {
+                            modal.error = Some(e.to_string());
+                            modal.last_executed_query = Some(query);
+                        }
+                        return;
+                    }
+                }
+            }
+            combined.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.cmp(&a.id)));
+            combined.truncate(50);
+            Ok(combined)
+        }
+    };
+
+    if let Some(ref mut modal) = state.search_modal {
+        modal.last_executed_query = Some(query);
+        modal.selected = 0;
+        match search_res {
+            Ok(msgs) => {
+                modal.results = msgs;
+                modal.error = None;
+            }
+            Err(e) => {
+                modal.results.clear();
+                modal.error = Some(e.to_string());
+            }
+        }
+    }
+}
+
+async fn jump_to_search_result(
+    msg: crusty_ipc::HistoryMessageDto,
+    state: &mut AppState,
+    client: Option<&IpcClient>,
+    history_tx: Option<&HistoryTaskTx>,
+) {
+    let id = BufferId::new(&msg.network, &msg.target);
+    state.ensure_buffer(&msg.network, &msg.target);
+    state.select_buffer(id.clone());
+    state.focused_pane = FocusedPane::Chat;
+
+    let highlight = HighlightedMessage {
+        buffer_id: id.clone(),
+        msg_id: Some(msg.id),
+        ts_ms: msg.ts_ms,
+        body: msg.body.clone(),
+        expires_at: Instant::now() + SEARCH_HIGHLIGHT_TTL,
+    };
+    state.highlighted_message = Some(highlight.clone());
+
+    let already_loaded = state
+        .buffers
+        .get(&id)
+        .is_some_and(|b| b.messages.iter().any(|m| highlight.matches(&id, m)));
+
+    if !already_loaded {
+        if let Some(c) = client {
+            // Fetch a window of history containing the target message ID so it is visible.
+            let params = HistoryFetchParams {
+                network: msg.network.clone(),
+                target: msg.target.clone(),
+                before_id: Some(msg.id.saturating_add(25)),
+                after_id: None,
+                before_ts_ms: None,
+                after_ts_ms: None,
+                limit: 50,
+            };
+            if let Ok(hist) = c
+                .call::<_, HistoryFetchResult>(methods::HISTORY_FETCH, &params)
+                .await
+            {
+                if let Some(buf) = state.buffers.get_mut(&id) {
+                    buf.merge_catchup_history(hist.messages, true);
+                }
+            }
+        }
+    }
+
+    // Scroll the target buffer so the highlighted message is brought into view.
+    if let Some(buf) = state.buffers.get_mut(&id) {
+        if let Some(pos) = buf.messages.iter().position(|m| highlight.matches(&id, m)) {
+            let from_bottom = buf.messages.len().saturating_sub(pos + 1);
+            buf.scroll_offset = from_bottom;
+        }
+    }
+
+    if let Some(c) = client {
+        sync_active_buffer(c, state, history_tx).await;
+    }
+}
+
 async fn handle_search_modal_key(
     key_ev: KeyEvent,
     state: &mut AppState,
@@ -1377,37 +1526,63 @@ async fn handle_search_modal_key(
     history_tx: Option<&HistoryTaskTx>,
 ) {
     match (key_ev.code, key_ev.modifiers) {
-        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+        (KeyCode::Esc, _) => {
             state.search_modal = None;
         }
-        (KeyCode::Up, _)
-        | (KeyCode::Char('k'), KeyModifiers::NONE)
-        | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+        (KeyCode::Tab, _) => {
+            if let Some(ref mut modal) = state.search_modal {
+                modal.cycle_scope();
+                modal.last_executed_query = None;
+            }
+            if let Some(c) = client {
+                if state
+                    .search_modal
+                    .as_ref()
+                    .is_some_and(|m| !m.query.trim().is_empty())
+                {
+                    execute_modal_search(c, state).await;
+                }
+            }
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
             if let Some(ref mut modal) = state.search_modal {
                 modal.selected = modal.selected.saturating_sub(1);
             }
         }
-        (KeyCode::Down, _)
-        | (KeyCode::Char('j'), KeyModifiers::NONE)
-        | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+        (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
             if let Some(ref mut modal) = state.search_modal {
                 if !modal.results.is_empty() {
                     modal.selected = (modal.selected + 1).min(modal.results.len() - 1);
                 }
             }
         }
+        (KeyCode::Backspace, _) => {
+            if let Some(ref mut modal) = state.search_modal {
+                modal.query.pop();
+            }
+        }
+        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            if let Some(ref mut modal) = state.search_modal {
+                modal.query.push(ch);
+            }
+        }
         (KeyCode::Enter, _) => {
+            let needs_search = state.search_modal.as_ref().is_some_and(|m| {
+                let q = m.query.trim();
+                !q.is_empty() && m.last_executed_query.as_deref() != Some(q)
+            });
+            if needs_search {
+                if let Some(c) = client {
+                    execute_modal_search(c, state).await;
+                }
+                return;
+            }
             let chosen = state
                 .search_modal
                 .take()
                 .and_then(|m| m.results.into_iter().nth(m.selected));
             if let Some(msg) = chosen {
-                state.ensure_buffer(&msg.network, &msg.target);
-                state.select_buffer(BufferId::new(&msg.network, &msg.target));
-                state.focused_pane = FocusedPane::Chat;
-                if let Some(c) = client {
-                    sync_active_buffer(c, state, history_tx).await;
-                }
+                jump_to_search_result(msg, state, client, history_tx).await;
             }
         }
         _ => {}
@@ -1420,6 +1595,7 @@ async fn handle_mouse_event(
     client: Option<&IpcClient>,
     registry: &CommandRegistry,
     history_tx: Option<&HistoryTaskTx>,
+    last_click: &mut Option<(Instant, u16, u16)>,
 ) {
     if let Some(ref mut modal) = state.search_modal {
         match mouse_ev.kind {
@@ -1483,6 +1659,18 @@ async fn handle_mouse_event(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            let now = Instant::now();
+            let is_double_click = last_click.is_some_and(|(prev_t, prev_col, prev_row)| {
+                now.saturating_duration_since(prev_t) <= DOUBLE_CLICK_WINDOW
+                    && row == prev_row
+                    && col.abs_diff(prev_col) <= 2
+            });
+            *last_click = if is_double_click {
+                None
+            } else {
+                Some((now, col, row))
+            };
+
             if let Some(r) = areas.buffer_tree.filter(|&r| point_in_rect(col, row, r)) {
                 state.focused_pane = FocusedPane::BufferTree;
                 // Inner rows start 1 cell below top border
@@ -1510,14 +1698,45 @@ async fn handle_mouse_event(
                 let inner_bottom = r.1.saturating_add(r.3.saturating_sub(1));
                 if row >= inner_y && row < inner_bottom {
                     let idx = usize::from(row - inner_y);
+                    let mut double_clicked_target: Option<(String, String)> = None;
                     if let Some(buf) = state.current_buffer_mut() {
                         if idx < buf.members.len() {
                             buf.selected_nick_index = idx;
+                            if is_double_click {
+                                double_clicked_target =
+                                    Some((buf.id.network.clone(), buf.members[idx].nick.clone()));
+                            }
+                        }
+                    }
+                    if let Some((network, nick)) = double_clicked_target {
+                        state.ensure_buffer(&network, &nick);
+                        state.select_buffer(BufferId::new(&network, &nick));
+                        state.focused_pane = FocusedPane::Chat;
+                        if let Some(c) = client {
+                            sync_active_buffer(c, state, history_tx).await;
                         }
                     }
                 }
             } else if areas.chat.is_some_and(|r| point_in_rect(col, row, r)) {
                 state.focused_pane = FocusedPane::Chat;
+                if is_double_click {
+                    let hit_nick = state
+                        .last_chat_nick_hits
+                        .borrow()
+                        .iter()
+                        .find(|h| h.row == row && col >= h.col_start && col <= h.col_end)
+                        .map(|h| h.nick.clone());
+                    if let (Some(nick), Some(network)) = (
+                        hit_nick,
+                        state.active_buffer.as_ref().map(|id| id.network.clone()),
+                    ) {
+                        state.ensure_buffer(&network, &nick);
+                        state.select_buffer(BufferId::new(&network, &nick));
+                        if let Some(c) = client {
+                            sync_active_buffer(c, state, history_tx).await;
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -1572,5 +1791,110 @@ mod tests {
 
         handle_offline_action(Action::Quit, &mut state);
         assert!(state.should_quit);
+    }
+
+    #[test]
+    fn search_modal_cycles_global_and_network_scopes() {
+        let mut modal = SearchModalState::new(String::new(), vec!["libera".into(), "oftc".into()]);
+        assert_eq!(modal.scope, SearchScope::Global);
+        modal.cycle_scope();
+        assert_eq!(modal.scope, SearchScope::Networks(vec!["libera".into()]));
+        modal.cycle_scope();
+        assert_eq!(modal.scope, SearchScope::Networks(vec!["oftc".into()]));
+        modal.cycle_scope();
+        assert_eq!(modal.scope, SearchScope::Global);
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_preserves_open_channels_queries_and_messages() {
+        use crusty_ipc::ConnectionPhaseDto;
+
+        let mut state = AppState::new(LayoutConfig::default());
+        state.ensure_network("libera");
+        state.ensure_buffer("libera", "#rust");
+        state.ensure_buffer("libera", "alice");
+        let ch_id = BufferId::new("libera", "#rust");
+        let dm_id = BufferId::new("libera", "alice");
+
+        state
+            .buffers
+            .get_mut(&ch_id)
+            .unwrap()
+            .messages
+            .push(crate::DisplayMessage {
+                id: Some(1),
+                msgid: None,
+                ts_ms: 1000,
+                sender: Some("bob".into()),
+                kind: "privmsg".into(),
+                text: "keep me".into(),
+                is_highlight: false,
+                is_echo: false,
+            });
+        state
+            .buffers
+            .get_mut(&dm_id)
+            .unwrap()
+            .messages
+            .push(crate::DisplayMessage {
+                id: Some(2),
+                msgid: None,
+                ts_ms: 2000,
+                sender: Some("alice".into()),
+                kind: "privmsg".into(),
+                text: "private message".into(),
+                is_highlight: false,
+                is_echo: false,
+            });
+
+        // Simulate disconnect + server PART during disconnect + reconnect
+        state.apply_event(EventEnvelope {
+            seq: 1,
+            ts: "2026-12-13T00:00:00Z".into(),
+            event: IpcEvent::NetworkStateChanged {
+                network: "libera".into(),
+                phase: ConnectionPhaseDto::Disconnected,
+                nick: "me".into(),
+            },
+        });
+        state.apply_event(EventEnvelope {
+            seq: 2,
+            ts: "2026-12-13T00:00:01Z".into(),
+            event: IpcEvent::ChannelParted {
+                network: "libera".into(),
+                channel: "#rust".into(),
+                nick: "me".into(),
+                sender_mask: None,
+                account: None,
+                reason: None,
+                is_self: true,
+            },
+        });
+        state.apply_event(EventEnvelope {
+            seq: 3,
+            ts: "2026-12-13T00:00:02Z".into(),
+            event: IpcEvent::NetworkStateChanged {
+                network: "libera".into(),
+                phase: ConnectionPhaseDto::Registered,
+                nick: "me".into(),
+            },
+        });
+
+        assert!(state.buffers.contains_key(&ch_id));
+        assert!(state.buffers.contains_key(&dm_id));
+        assert!(state
+            .buffers
+            .get(&ch_id)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.text == "keep me"));
+        assert!(state
+            .buffers
+            .get(&dm_id)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.text == "private message"));
     }
 }

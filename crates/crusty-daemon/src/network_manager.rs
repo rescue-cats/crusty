@@ -689,6 +689,15 @@ async fn run_network_supervisor(
         .into_iter()
         .map(|ch| (ch.to_ascii_lowercase(), ch))
         .collect();
+    // Preserve any channels previously open before a disconnect/reconnect cycle.
+    {
+        let snap = snapshot.read().await;
+        for (lower, ch) in &snap.channels {
+            tracked_channels
+                .entry(lower.clone())
+                .or_insert_with(|| ch.name.clone());
+        }
+    }
 
     loop {
         update_phase(
@@ -1043,7 +1052,10 @@ async fn update_phase(
             snap.active_caps.clear();
         }
         if phase == ConnectionPhase::Disconnected {
-            snap.channels.clear();
+            // Preserve open channel entries across disconnect/reconnect; clear stale member lists.
+            for ch in snap.channels.values_mut() {
+                ch.members.clear();
+            }
         }
         snap.nick.clone()
     };
