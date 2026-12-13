@@ -160,6 +160,7 @@ pub struct TuiConfig {
     pub allow_plaintext_secrets: bool,
     pub connection: ConnectionSection,
     pub layout: LayoutConfig,
+    pub notifications: NotificationsConfig,
     pub theme: ThemeConfig,
     pub keybindings: KeybindingsConfig,
 }
@@ -213,6 +214,8 @@ pub struct LayoutConfig {
     pub nicklist_min_width: u16,
     pub timestamp_format: String,
     pub history_page_size: usize,
+    pub mouse: bool,
+    pub hyperlinks: bool,
 }
 
 impl Default for LayoutConfig {
@@ -225,6 +228,37 @@ impl Default for LayoutConfig {
             nicklist_min_width: 100,
             timestamp_format: "%H:%M".into(),
             history_page_size: 50,
+            mouse: true,
+            hyperlinks: true,
+        }
+    }
+}
+
+/// Terminal OSC notification protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OscNotifyMode {
+    None,
+    #[default]
+    Osc9,
+    Osc777,
+}
+
+/// `[notifications]` section of `tui.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    pub bell: bool,
+    pub osc: OscNotifyMode,
+    pub cooldown_secs: u64,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            bell: true,
+            osc: OscNotifyMode::Osc9,
+            cooldown_secs: 5,
         }
     }
 }

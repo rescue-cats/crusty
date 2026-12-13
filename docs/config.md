@@ -102,6 +102,13 @@ show_buffer_tree = true
 show_nicklist = true
 nicklist_min_width = 100
 timestamp_format = "%H:%M"
+mouse = true                  # toggle live with /mouse [on|off]
+hyperlinks = true             # OSC-8 clickable URLs in chat
+
+[notifications]
+bell = true                   # terminal BEL (\x07) on highlight/DM
+osc = "osc9"                  # "none" | "osc9" | "osc777"
+cooldown_secs = 5             # per-buffer notification cooldown
 
 [theme]
 preset = "default"            # or custom hex/ANSI overrides

@@ -10,6 +10,7 @@ pub mod config;
 pub mod ctl;
 pub mod error;
 pub mod format;
+pub mod notify;
 pub mod state;
 pub mod theme;
 pub mod ui;
@@ -17,9 +18,13 @@ pub mod ui;
 pub use action::{Action, Keymap};
 pub use client::{Endpoint, IpcClient};
 pub use commands::{complete_input, CommandOutcome, CommandRegistry};
-pub use config::{LayoutConfig, ThemeConfig, TokenSource, TuiConfig, XdgTuiPaths};
+pub use config::{
+    LayoutConfig, NotificationsConfig, OscNotifyMode, ThemeConfig, TokenSource, TuiConfig,
+    XdgTuiPaths,
+};
 pub use ctl::CtlCommand;
 pub use error::TuiError;
+pub use notify::Notifier;
 pub use state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane};
 pub use theme::Theme;
 

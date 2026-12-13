@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,13 +15,21 @@ fn install_terminal_panic_hook() {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+            let _ = execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
             prev(info);
         }));
     });
 }
 
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -42,6 +50,7 @@ use crate::client::IpcClient;
 use crate::commands::{complete_next, complete_prev, CommandOutcome, CommandRegistry};
 use crate::config::{TuiConfig, XdgTuiPaths};
 use crate::error::TuiError;
+use crate::notify::Notifier;
 use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
@@ -137,12 +146,16 @@ pub async fn run_interactive(
     let mut event_rx = Some(event_rx);
     let mut backoff = IpcReconnectBackoff::default();
     let mut reconnect_deadline: Option<Instant> = None;
+    let mut notifier = Notifier::new(config.notifications.clone());
 
     // Install terminal restore guard & panic hook
     install_terminal_panic_hook();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    if state.layout.mouse {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     let _restore = TerminalRestoreGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -161,7 +174,8 @@ pub async fn run_interactive(
     let mut last_wall_tick = SystemTime::now();
 
     loop {
-        terminal.draw(|frame| ui::draw(frame, &state, &theme))?;
+        let osc8 = state.layout.hyperlinks;
+        terminal.draw(|frame| ui::draw_with_osc8(frame, &state, &theme, osc8))?;
 
         if state.should_quit || state.should_detach {
             if let Some(ref c) = client {
@@ -196,6 +210,16 @@ pub async fn run_interactive(
                             state.input.insert_char(mapped);
                         }
                     }
+                    Some(Ok(Event::Mouse(mouse_ev))) if state.layout.mouse => {
+                        handle_mouse_event(
+                            mouse_ev,
+                            &mut state,
+                            client.as_ref(),
+                            &registry,
+                            Some(&history_tx),
+                        )
+                        .await;
+                    }
                     Some(Ok(Event::Resize(w, _))) => {
                         state.last_terminal_width.set(w);
                         state.normalize_focus();
@@ -213,6 +237,7 @@ pub async fn run_interactive(
                 match maybe_ipc {
                     Some(env) => {
                         let lagged = matches!(env.event, IpcEvent::StreamLagged { .. });
+                        maybe_emit_notification(&mut notifier, &env.event);
                         state.apply_event(env);
                         if let Some(ref c) = client {
                             if lagged {
@@ -480,6 +505,22 @@ fn handle_offline_action(action: Action, state: &mut AppState) {
                     state.should_quit = true;
                 } else if trimmed == "/detach" {
                     state.should_detach = true;
+                } else if trimmed == "/mouse" || trimmed.starts_with("/mouse ") {
+                    let arg = trimmed
+                        .strip_prefix("/mouse")
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let next = match arg.as_str() {
+                        "" => !state.layout.mouse,
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => {
+                            state.push_local_system_message("usage: /mouse [on|off]");
+                            return;
+                        }
+                    };
+                    set_mouse_capture(state, next);
                 } else {
                     state.push_local_system_message(
                         "Disconnected from crustyd; waiting to reconnect...",
@@ -804,6 +845,10 @@ async fn execute_input_line(
                 buf.scroll_offset = 0;
                 buf.history_exhausted = false;
             }
+        }
+        Ok(CommandOutcome::ToggleMouse(explicit)) => {
+            let next = explicit.unwrap_or(!state.layout.mouse);
+            set_mouse_capture(state, next);
         }
         Ok(CommandOutcome::Detach) => {
             state.should_detach = true;
@@ -1208,12 +1253,169 @@ async fn mark_active_read(client: &IpcClient, state: &mut AppState) {
         .await;
 }
 
+fn set_mouse_capture(state: &mut AppState, enabled: bool) {
+    state.layout.mouse = enabled;
+    let mut stdout = io::stdout();
+    if enabled {
+        let _ = execute!(stdout, EnableMouseCapture);
+        state.set_transient_notice("Mouse capture enabled", TRANSIENT_NOTICE_TTL);
+    } else {
+        let _ = execute!(stdout, DisableMouseCapture);
+        state.set_transient_notice(
+            "Mouse capture disabled (native text selection active)",
+            TRANSIENT_NOTICE_TTL,
+        );
+    }
+}
+
+fn maybe_emit_notification(notifier: &mut Notifier, event: &IpcEvent) {
+    let IpcEvent::MessageReceived {
+        network,
+        target,
+        sender,
+        text,
+        is_highlight,
+        is_echo,
+        ..
+    } = event
+    else {
+        return;
+    };
+    if *is_echo {
+        return;
+    }
+    let is_dm = !target.starts_with('#') && !target.starts_with('&');
+    if !*is_highlight && !is_dm {
+        return;
+    }
+    let buffer_id = BufferId::new(network, target);
+    let title = if is_dm {
+        sender.as_deref().unwrap_or(target.as_str())
+    } else {
+        target.as_str()
+    };
+    let body = match sender.as_deref() {
+        Some(nick) if !is_dm => format!("<{nick}> {text}"),
+        _ => text.clone(),
+    };
+    if let Some(seq) = notifier.maybe_notify(&buffer_id, title, &body, Instant::now()) {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(seq.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
+fn point_in_rect(col: u16, row: u16, rect: (u16, u16, u16, u16)) -> bool {
+    let (x, y, w, h) = rect;
+    col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
+}
+
+async fn handle_mouse_event(
+    mouse_ev: MouseEvent,
+    state: &mut AppState,
+    client: Option<&IpcClient>,
+    registry: &CommandRegistry,
+    history_tx: Option<&HistoryTaskTx>,
+) {
+    let areas = state.last_areas.get();
+    let col = mouse_ev.column;
+    let row = mouse_ev.row;
+
+    match mouse_ev.kind {
+        MouseEventKind::ScrollUp => {
+            if areas
+                .buffer_tree
+                .is_some_and(|r| point_in_rect(col, row, r))
+            {
+                if let Some(c) = client {
+                    handle_action_inner(Action::PrevBuffer, state, c, registry, history_tx).await;
+                } else {
+                    handle_offline_action(Action::PrevBuffer, state);
+                }
+            } else if areas.nicklist.is_some_and(|r| point_in_rect(col, row, r)) {
+                state.nicklist_up();
+            } else if areas.chat.is_some_and(|r| point_in_rect(col, row, r)) {
+                if let Some(c) = client {
+                    handle_action_inner(Action::ScrollUp(3), state, c, registry, history_tx).await;
+                } else {
+                    handle_offline_action(Action::ScrollUp(3), state);
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if areas
+                .buffer_tree
+                .is_some_and(|r| point_in_rect(col, row, r))
+            {
+                if let Some(c) = client {
+                    handle_action_inner(Action::NextBuffer, state, c, registry, history_tx).await;
+                } else {
+                    handle_offline_action(Action::NextBuffer, state);
+                }
+            } else if areas.nicklist.is_some_and(|r| point_in_rect(col, row, r)) {
+                state.nicklist_down();
+            } else if areas.chat.is_some_and(|r| point_in_rect(col, row, r)) {
+                if let Some(c) = client {
+                    handle_action_inner(Action::ScrollDown(3), state, c, registry, history_tx)
+                        .await;
+                } else {
+                    handle_offline_action(Action::ScrollDown(3), state);
+                }
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(r) = areas.buffer_tree.filter(|&r| point_in_rect(col, row, r)) {
+                state.focused_pane = FocusedPane::BufferTree;
+                // Inner rows start 1 cell below top border
+                let inner_y = r.1.saturating_add(1);
+                let inner_bottom = r.1.saturating_add(r.3.saturating_sub(1));
+                if row >= inner_y && row < inner_bottom {
+                    let idx = usize::from(row - inner_y);
+                    let visible = state.visible_buffer_tree_ids();
+                    if let Some(clicked_id) = visible.get(idx).cloned() {
+                        if state.active_buffer.as_ref() == Some(&clicked_id)
+                            && clicked_id.is_server()
+                        {
+                            state.toggle_collapse_active_network();
+                        } else {
+                            state.select_buffer(clicked_id);
+                        }
+                        if let Some(c) = client {
+                            sync_active_buffer(c, state, history_tx).await;
+                        }
+                    }
+                }
+            } else if let Some(r) = areas.nicklist.filter(|&r| point_in_rect(col, row, r)) {
+                state.focused_pane = FocusedPane::Nicklist;
+                let inner_y = r.1.saturating_add(1);
+                let inner_bottom = r.1.saturating_add(r.3.saturating_sub(1));
+                if row >= inner_y && row < inner_bottom {
+                    let idx = usize::from(row - inner_y);
+                    if let Some(buf) = state.current_buffer_mut() {
+                        if idx < buf.members.len() {
+                            buf.selected_nick_index = idx;
+                        }
+                    }
+                }
+            } else if areas.chat.is_some_and(|r| point_in_rect(col, row, r)) {
+                state.focused_pane = FocusedPane::Chat;
+            }
+        }
+        _ => {}
+    }
+}
+
 struct TerminalRestoreGuard;
 
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
     }
 }
 

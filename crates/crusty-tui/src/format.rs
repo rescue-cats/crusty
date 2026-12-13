@@ -279,6 +279,91 @@ const EXTENDED_PALETTE: [(u8, u8, u8); 83] = [
     (0xff, 0xff, 0xff), // 98
 ];
 
+/// Finds all `http://` and `https://` URL byte ranges in `text`, trimming trailing
+/// sentence punctuation while preserving balanced parentheses (e.g. Wikipedia URLs).
+#[must_use]
+pub fn find_url_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut search_from = 0usize;
+
+    while search_from < text.len() {
+        let slice = &text[search_from..];
+        let next_http = slice.find("http://");
+        let next_https = slice.find("https://");
+        let rel_start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = search_from + rel_start;
+        let tail = &text[start..];
+        let raw_end = tail
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"'))
+            .map_or(text.len(), |offset| start + offset);
+
+        let mut end = raw_end;
+        while end > start {
+            let candidate = &text[start..end];
+            let Some(last) = candidate.chars().next_back() else {
+                break;
+            };
+            let should_trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']' | '}' => true,
+                ')' => {
+                    let opens = candidate.chars().filter(|&c| c == '(').count();
+                    let closes = candidate.chars().filter(|&c| c == ')').count();
+                    closes > opens
+                }
+                _ => false,
+            };
+            if should_trim {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let url = &text[start..end];
+        let min_len = if url.starts_with("https://") { 9 } else { 8 };
+        if url.len() >= min_len {
+            ranges.push((start, end));
+        }
+        search_from = raw_end.max(start + 1);
+    }
+
+    ranges
+}
+
+/// Splits spans containing `http://` or `https://` URLs and adds `Modifier::UNDERLINED`
+/// to each URL segment.
+#[must_use]
+pub fn style_urls(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let text = span.content.as_ref();
+        let ranges = find_url_ranges(text);
+        if ranges.is_empty() {
+            out.push(span);
+            continue;
+        }
+        let base_style = span.style;
+        let url_style = base_style.add_modifier(Modifier::UNDERLINED);
+        let mut cursor = 0usize;
+        for (start, end) in ranges {
+            if start > cursor {
+                out.push(Span::styled(text[cursor..start].to_string(), base_style));
+            }
+            out.push(Span::styled(text[start..end].to_string(), url_style));
+            cursor = end;
+        }
+        if cursor < text.len() {
+            out.push(Span::styled(text[cursor..].to_string(), base_style));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +420,24 @@ mod tests {
 
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "red52def hex italunderstrikemonobell");
+    }
+
+    #[test]
+    fn finds_and_styles_http_and_https_urls_with_punctuation() {
+        let text = "Check (https://example.com/a(b)), and http://rust-lang.org/!";
+        let ranges = find_url_ranges(text);
+        let urls: Vec<&str> = ranges.iter().map(|&(s, e)| &text[s..e]).collect();
+        assert_eq!(
+            urls,
+            vec!["https://example.com/a(b)", "http://rust-lang.org/"]
+        );
+
+        let styled = style_urls(parse_irc_text(text, Style::default()));
+        assert!(styled
+            .iter()
+            .any(|s| s.content == "https://example.com/a(b)"
+                && s.style.add_modifier.contains(Modifier::UNDERLINED)));
+        assert!(styled.iter().any(|s| s.content == "http://rust-lang.org/"
+            && s.style.add_modifier.contains(Modifier::UNDERLINED)));
     }
 }

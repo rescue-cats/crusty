@@ -24,6 +24,8 @@ pub enum CommandOutcome {
     },
     /// Clear the active buffer's in-memory scrollback (`/clear`).
     ClearBuffer,
+    /// Toggle or explicitly set terminal mouse capture (`/mouse [on|off]`).
+    ToggleMouse(Option<bool>),
     /// Detach TUI from `crustyd` (`/detach`).
     Detach,
     /// Quit TUI (`/quit`; shuts down ephemeral `crustyd`).
@@ -138,6 +140,11 @@ impl CommandRegistry {
                 "Full-text search message history",
             ),
             ("clear", "/clear", "Clear active buffer scrollback"),
+            (
+                "mouse",
+                "/mouse [on|off]",
+                "Toggle terminal mouse capture (disable for native text selection)",
+            ),
             (
                 "detach",
                 "/detach",
@@ -575,6 +582,15 @@ impl CommandRegistry {
                 Ok(CommandOutcome::Help(topic))
             }
             "clear" => Ok(CommandOutcome::ClearBuffer),
+            "mouse" => {
+                let arg = rest.split_whitespace().next().map(str::to_ascii_lowercase);
+                match arg.as_deref() {
+                    None => Ok(CommandOutcome::ToggleMouse(None)),
+                    Some("on" | "true" | "1") => Ok(CommandOutcome::ToggleMouse(Some(true))),
+                    Some("off" | "false" | "0") => Ok(CommandOutcome::ToggleMouse(Some(false))),
+                    _ => Err(TuiError::Command("usage: /mouse [on|off]".into())),
+                }
+            }
             "detach" => Ok(CommandOutcome::Detach),
             "quit" => Ok(CommandOutcome::Quit),
             other => Err(TuiError::Command(format!("unhandled command: /{other}"))),

@@ -6,12 +6,23 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::format::parse_irc_text;
-use crate::state::{AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane};
+use crate::format::{find_url_ranges, parse_irc_text, style_urls};
+use crate::state::{
+    AppState, BufferId, BufferKind, BufferState, DisplayMessage, FocusedPane, PaneAreas,
+};
 use crate::theme::Theme;
 
-/// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md` & ADR-0001.
+/// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md`.
+///
+/// Renders without raw OSC-8 escape codes so `TestBackend` snapshots remain clean.
+/// Interactive terminal rendering uses [`draw_with_osc8`].
 pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
+    draw_with_osc8(frame, state, theme, false);
+}
+
+/// Renders the 3-pane TUI, optionally annotating rendered chat URLs with OSC-8 terminal
+/// hyperlink sequences on the post-layout buffer cells.
+pub fn draw_with_osc8(frame: &mut Frame<'_>, state: &AppState, theme: &Theme, enable_osc8: bool) {
     let area = frame.area();
     if area.height < 4 || area.width < 10 {
         return;
@@ -56,21 +67,34 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         .constraints(h_constraints)
         .split(main_area);
 
+    let mut areas = PaneAreas::default();
     let mut idx = 0;
     if show_tree {
-        render_buffer_tree(frame, h_chunks[idx], state, theme);
+        let tree_area = h_chunks[idx];
+        areas.buffer_tree = Some((tree_area.x, tree_area.y, tree_area.width, tree_area.height));
+        render_buffer_tree(frame, tree_area, state, theme);
         idx += 1;
     }
     let chat_area = h_chunks[idx];
+    areas.chat = Some((chat_area.x, chat_area.y, chat_area.width, chat_area.height));
     idx += 1;
-    render_chat_pane(frame, chat_area, state, theme);
+    let msg_inner = render_chat_pane(frame, chat_area, state, theme);
 
     if show_nicks {
-        render_nicklist(frame, h_chunks[idx], state, theme);
+        let nick_area = h_chunks[idx];
+        areas.nicklist = Some((nick_area.x, nick_area.y, nick_area.width, nick_area.height));
+        render_nicklist(frame, nick_area, state, theme);
     }
+    state.last_areas.set(areas);
 
     render_status_bar(frame, status_area, state, theme);
     render_input_bar(frame, input_area, state, theme);
+
+    if enable_osc8 {
+        if let Some(inner) = msg_inner {
+            apply_osc8_hyperlinks(frame.buffer_mut(), inner);
+        }
+    }
 }
 
 fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -156,7 +180,12 @@ fn render_buffer_tree(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme
     frame.render_stateful_widget(list, area, &mut list_state);
 }
 
-fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+fn render_chat_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<Rect> {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(1)])
@@ -181,7 +210,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
                     .border_style(Style::default().fg(chat_border)),
             );
         frame.render_widget(empty, area);
-        return;
+        return None;
     };
 
     // Topic header
@@ -189,7 +218,7 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
     let mut topic_spans = vec![Span::styled(buf.display_name.clone(), topic_style)];
     if let Some(t) = buf.topic.as_deref().filter(|t| !t.is_empty()) {
         topic_spans.push(Span::styled(" — ", topic_style));
-        topic_spans.extend(parse_irc_text(t, topic_style));
+        topic_spans.extend(style_urls(parse_irc_text(t, topic_style)));
     }
     let topic_widget = Paragraph::new(Line::from(topic_spans))
         .style(topic_style)
@@ -228,6 +257,61 @@ fn render_chat_pane(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: 
                 .border_style(Style::default().fg(chat_border)),
         );
     frame.render_widget(messages_widget, msg_area);
+    if msg_area.width > 2 && msg_area.height > 2 {
+        Some(Rect {
+            x: msg_area.x + 1,
+            y: msg_area.y + 1,
+            width: msg_area.width - 2,
+            height: msg_area.height - 2,
+        })
+    } else {
+        None
+    }
+}
+
+/// Post-pass annotating visible `http://` / `https://` tokens inside `area` with OSC-8
+/// terminal hyperlink escapes without distorting Ratatui cell widths.
+fn apply_osc8_hyperlinks(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    for y in area.y..area.y.saturating_add(area.height) {
+        let mut row_text = String::new();
+        let mut byte_to_col: Vec<(usize, u16)> = Vec::new();
+        for x in area.x..area.x.saturating_add(area.width) {
+            let sym = buf[(x, y)].symbol();
+            if sym.is_empty() {
+                continue;
+            }
+            byte_to_col.push((row_text.len(), x));
+            row_text.push_str(sym);
+        }
+
+        for (start, end) in find_url_ranges(&row_text) {
+            let url = &row_text[start..end];
+            if url.chars().any(char::is_control) {
+                continue;
+            }
+            let first_col = byte_to_col
+                .iter()
+                .find(|&&(b, _)| b >= start)
+                .map(|&(_, x)| x);
+            let last_col = byte_to_col
+                .iter()
+                .rev()
+                .find(|&&(b, _)| b < end)
+                .map(|&(_, x)| x);
+            let (Some(start_x), Some(end_x)) = (first_col, last_col) else {
+                continue;
+            };
+            if start_x == end_x {
+                let sym = buf[(start_x, y)].symbol().to_string();
+                buf[(start_x, y)].set_symbol(&format!("\x1b]8;;{url}\x1b\\{sym}\x1b]8;;\x1b\\"));
+            } else {
+                let first_sym = buf[(start_x, y)].symbol().to_string();
+                buf[(start_x, y)].set_symbol(&format!("\x1b]8;;{url}\x1b\\{first_sym}"));
+                let last_sym = buf[(end_x, y)].symbol().to_string();
+                buf[(end_x, y)].set_symbol(&format!("{last_sym}\x1b]8;;\x1b\\"));
+            }
+        }
+    }
 }
 
 /// Estimates how many visual rows a single `Line` occupies when word-wrapped to `width`.
@@ -347,7 +431,7 @@ fn format_message_line(
                     .fg(theme.nick_color(nick))
                     .add_modifier(Modifier::ITALIC),
             ));
-            spans.extend(parse_irc_text(&msg.text, body_style));
+            spans.extend(style_urls(parse_irc_text(&msg.text, body_style)));
         }
         "notice" => {
             let nick = msg.sender.as_deref().unwrap_or("server");
@@ -357,7 +441,7 @@ fn format_message_line(
                     .fg(theme.nick_color(nick))
                     .add_modifier(Modifier::BOLD),
             ));
-            spans.extend(parse_irc_text(&msg.text, body_style));
+            spans.extend(style_urls(parse_irc_text(&msg.text, body_style)));
         }
         "privmsg" => {
             if let Some(ref nick) = msg.sender {
@@ -366,11 +450,11 @@ fn format_message_line(
                     Style::default().fg(theme.nick_color(nick)),
                 ));
             }
-            spans.extend(parse_irc_text(&msg.text, body_style));
+            spans.extend(style_urls(parse_irc_text(&msg.text, body_style)));
         }
         _ => {
             spans.push(Span::styled("-- ", body_style));
-            spans.extend(parse_irc_text(&msg.text, body_style));
+            spans.extend(style_urls(parse_irc_text(&msg.text, body_style)));
         }
     }
 
@@ -561,5 +645,61 @@ mod tests {
             format_ts_ms(ts_ms, "[%Y-%m-%d %H:%M]", utc),
             "[2026-12-11 20:00]"
         );
+    }
+
+    #[test]
+    fn draw_with_osc8_annotates_urls_only_when_enabled() {
+        use crate::config::LayoutConfig;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut state = AppState::new(LayoutConfig::default());
+        state.ensure_network("libera");
+        state.ensure_buffer("libera", "#rust");
+        let id = BufferId::new("libera", "#rust");
+        state.select_buffer(id.clone());
+        state
+            .buffers
+            .get_mut(&id)
+            .unwrap()
+            .messages
+            .push(DisplayMessage {
+                id: Some(1),
+                msgid: None,
+                ts_ms: 0,
+                sender: Some("alice".into()),
+                kind: "privmsg".into(),
+                text: "visit https://rust-lang.org now".into(),
+                is_highlight: false,
+                is_echo: false,
+            });
+        let theme = Theme::default();
+
+        let mut term_plain = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        term_plain
+            .draw(|f| draw_with_osc8(f, &state, &theme, false))
+            .unwrap();
+        let plain_dump: String = term_plain
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!plain_dump.contains("\x1b]8;;"));
+        assert!(state.last_areas.get().chat.is_some());
+
+        let mut term_osc8 = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        term_osc8
+            .draw(|f| draw_with_osc8(f, &state, &theme, true))
+            .unwrap();
+        let osc8_dump: String = term_osc8
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(osc8_dump.contains("\x1b]8;;https://rust-lang.org\x1b\\"));
     }
 }

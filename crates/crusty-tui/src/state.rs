@@ -559,6 +559,14 @@ impl InputState {
     }
 }
 
+/// Last rendered pane rectangles `(x, y, width, height)` for mouse hit-testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaneAreas {
+    pub buffer_tree: Option<(u16, u16, u16, u16)>,
+    pub chat: Option<(u16, u16, u16, u16)>,
+    pub nicklist: Option<(u16, u16, u16, u16)>,
+}
+
 /// Complete, pure, I/O-free state for the `crusty` TUI.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -575,6 +583,8 @@ pub struct AppState {
     pub status_notice_expires_at: Option<Instant>,
     /// Last rendered terminal width (used by `visible_panes` to avoid focusing hidden panes).
     pub last_terminal_width: Cell<u16>,
+    /// Last rendered pane bounds (used for mouse wheel & click hit-testing).
+    pub last_areas: Cell<PaneAreas>,
     pub last_seq: u64,
     pub should_quit: bool,
     pub should_detach: bool,
@@ -595,10 +605,28 @@ impl AppState {
             status_notice: None,
             status_notice_expires_at: None,
             last_terminal_width: Cell::new(120),
+            last_areas: Cell::new(PaneAreas::default()),
             last_seq: 0,
             should_quit: false,
             should_detach: false,
         }
+    }
+
+    /// Returns the ordered list of visible buffer tree rows matching `ui::render_buffer_tree`.
+    #[must_use]
+    pub fn visible_buffer_tree_ids(&self) -> Vec<BufferId> {
+        let mut out = Vec::new();
+        for (net_name, net) in &self.networks {
+            out.push(BufferId::server(net_name));
+            if !net.collapsed {
+                for id in self.buffers.keys() {
+                    if &id.network == net_name && !id.is_server() {
+                        out.push(id.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Ensures a network and its server status buffer exist.
