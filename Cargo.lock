@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "crusty-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hmac",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "crusty-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "crusty-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "rcgen",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "crusty-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "crusty-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "crossterm",
