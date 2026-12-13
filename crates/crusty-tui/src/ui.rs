@@ -1,6 +1,14 @@
+use std::io::Write;
+
+use crossterm::cursor::{MoveTo, RestorePosition, SavePosition};
+use crossterm::queue;
+use crossterm::style::{
+    Attribute, Color as CtColor, Print, ResetColor, SetAttribute, SetBackgroundColor,
+    SetForegroundColor,
+};
 use crusty_ipc::ConnectionPhaseDto;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
@@ -13,20 +21,34 @@ use crate::state::{
 };
 use crate::theme::Theme;
 
-/// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md`.
-///
-/// Renders without raw OSC-8 escape codes so `TestBackend` snapshots remain clean.
-/// Interactive terminal rendering uses [`draw_with_osc8`].
-pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
-    draw_with_osc8(frame, state, theme, false);
+/// A rendered chat URL segment ready for post-flush OSC-8 hyperlink overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedUrl {
+    pub x: u16,
+    pub y: u16,
+    pub url: String,
+    pub style: Style,
 }
 
-/// Renders the 3-pane TUI, optionally annotating rendered chat URLs with OSC-8 terminal
-/// hyperlink sequences on the post-layout buffer cells.
-pub fn draw_with_osc8(frame: &mut Frame<'_>, state: &AppState, theme: &Theme, enable_osc8: bool) {
+/// Pure Ratatui renderer (`fn draw(frame, &AppState, &Theme)`) per `docs/tui.md`.
+pub fn draw(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
+    let _ = draw_with_osc8(frame, state, theme, false);
+}
+
+/// Renders the 3-pane TUI while keeping every `ratatui::buffer::Cell` symbol pure text
+/// (so `Buffer::diff` width calculations are never corrupted by escape sequences).
+///
+/// When `enable_osc8` is `true` and no modal is open, returns the visible chat URLs so
+/// the caller can emit OSC-8 hyperlinks via [`write_osc8_overlay`] after `terminal.draw`.
+pub fn draw_with_osc8(
+    frame: &mut Frame<'_>,
+    state: &AppState,
+    theme: &Theme,
+    enable_osc8: bool,
+) -> Vec<RenderedUrl> {
     let area = frame.area();
     if area.height < 4 || area.width < 10 {
-        return;
+        return Vec::new();
     }
     state.last_terminal_width.set(area.width);
     if theme.bg != ratatui::style::Color::Reset {
@@ -91,11 +113,13 @@ pub fn draw_with_osc8(frame: &mut Frame<'_>, state: &AppState, theme: &Theme, en
     render_status_bar(frame, status_area, state, theme);
     render_input_bar(frame, input_area, state, theme);
 
-    if enable_osc8 {
-        if let Some(inner) = msg_inner {
-            apply_osc8_hyperlinks(frame.buffer_mut(), inner);
-        }
-    }
+    let urls = if enable_osc8 && state.search_modal.is_none() {
+        msg_inner
+            .map(|inner| collect_rendered_urls(frame.buffer_mut(), inner))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     if let Some(ref modal) = state.search_modal {
         render_search_modal(
@@ -107,6 +131,8 @@ pub fn draw_with_osc8(frame: &mut Frame<'_>, state: &AppState, theme: &Theme, en
             theme,
         );
     }
+
+    urls
 }
 
 fn render_search_modal(
@@ -519,9 +545,10 @@ fn extract_rendered_sender_nick(row: &str) -> Option<(usize, usize, String)> {
     None
 }
 
-/// Post-pass annotating visible `http://` / `https://` tokens inside `area` with OSC-8
-/// terminal hyperlink escapes without distorting Ratatui cell widths.
-fn apply_osc8_hyperlinks(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+/// Collects visible `http://` / `https://` URLs from rendered chat cells without mutating
+/// the Ratatui `Buffer` (preserving exact cell widths for `Buffer::diff`).
+fn collect_rendered_urls(buf: &ratatui::buffer::Buffer, area: Rect) -> Vec<RenderedUrl> {
+    let mut out = Vec::new();
     for y in area.y..area.y.saturating_add(area.height) {
         let mut row_text = String::new();
         let mut byte_to_col: Vec<(usize, u16)> = Vec::new();
@@ -539,29 +566,82 @@ fn apply_osc8_hyperlinks(buf: &mut ratatui::buffer::Buffer, area: Rect) {
             if url.chars().any(char::is_control) {
                 continue;
             }
-            let first_col = byte_to_col
+            let Some(start_x) = byte_to_col
                 .iter()
                 .find(|&&(b, _)| b >= start)
-                .map(|&(_, x)| x);
-            let last_col = byte_to_col
-                .iter()
-                .rev()
-                .find(|&&(b, _)| b < end)
-                .map(|&(_, x)| x);
-            let (Some(start_x), Some(end_x)) = (first_col, last_col) else {
+                .map(|&(_, x)| x)
+            else {
                 continue;
             };
-            if start_x == end_x {
-                let sym = buf[(start_x, y)].symbol().to_string();
-                buf[(start_x, y)].set_symbol(&format!("\x1b]8;;{url}\x1b\\{sym}\x1b]8;;\x1b\\"));
-            } else {
-                let first_sym = buf[(start_x, y)].symbol().to_string();
-                buf[(start_x, y)].set_symbol(&format!("\x1b]8;;{url}\x1b\\{first_sym}"));
-                let last_sym = buf[(end_x, y)].symbol().to_string();
-                buf[(end_x, y)].set_symbol(&format!("{last_sym}\x1b]8;;\x1b\\"));
-            }
+            let style = buf[(start_x, y)].style();
+            out.push(RenderedUrl {
+                x: start_x,
+                y,
+                url: url.to_string(),
+                style,
+            });
         }
     }
+    out
+}
+
+/// Writes OSC-8 clickable hyperlink overlays directly to the terminal after `terminal.draw`
+/// finishes flushing its frame, then restores the cursor position.
+pub fn write_osc8_overlay<W: Write>(writer: &mut W, urls: &[RenderedUrl]) -> std::io::Result<()> {
+    if urls.is_empty() {
+        return Ok(());
+    }
+    queue!(writer, SavePosition)?;
+    for item in urls {
+        queue!(writer, MoveTo(item.x, item.y))?;
+        if let Some(fg) = item.style.fg.and_then(to_crossterm_color) {
+            queue!(writer, SetForegroundColor(fg))?;
+        }
+        if let Some(bg) = item.style.bg.and_then(to_crossterm_color) {
+            queue!(writer, SetBackgroundColor(bg))?;
+        }
+        if item.style.add_modifier.contains(Modifier::BOLD) {
+            queue!(writer, SetAttribute(Attribute::Bold))?;
+        }
+        if item.style.add_modifier.contains(Modifier::ITALIC) {
+            queue!(writer, SetAttribute(Attribute::Italic))?;
+        }
+        queue!(writer, SetAttribute(Attribute::Underlined))?;
+        queue!(
+            writer,
+            Print(format!(
+                "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
+                item.url, item.url
+            ))
+        )?;
+        queue!(writer, SetAttribute(Attribute::Reset), ResetColor)?;
+    }
+    queue!(writer, RestorePosition)?;
+    writer.flush()
+}
+
+fn to_crossterm_color(c: Color) -> Option<CtColor> {
+    Some(match c {
+        Color::Reset => CtColor::Reset,
+        Color::Black => CtColor::Black,
+        Color::Red => CtColor::DarkRed,
+        Color::Green => CtColor::DarkGreen,
+        Color::Yellow => CtColor::DarkYellow,
+        Color::Blue => CtColor::DarkBlue,
+        Color::Magenta => CtColor::DarkMagenta,
+        Color::Cyan => CtColor::DarkCyan,
+        Color::Gray => CtColor::Grey,
+        Color::DarkGray => CtColor::DarkGrey,
+        Color::LightRed => CtColor::Red,
+        Color::LightGreen => CtColor::Green,
+        Color::LightYellow => CtColor::Yellow,
+        Color::LightBlue => CtColor::Blue,
+        Color::LightMagenta => CtColor::Magenta,
+        Color::LightCyan => CtColor::Cyan,
+        Color::White => CtColor::White,
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        Color::Indexed(i) => CtColor::AnsiValue(i),
+    })
 }
 
 /// Estimates how many visual rows a single `Line` occupies when word-wrapped to `width`.
@@ -945,31 +1025,43 @@ mod tests {
         let theme = Theme::default();
 
         let mut term_plain = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut plain_urls = Vec::new();
         term_plain
-            .draw(|f| draw_with_osc8(f, &state, &theme, false))
+            .draw(|f| {
+                plain_urls = draw_with_osc8(f, &state, &theme, false);
+            })
             .unwrap();
-        let plain_dump: String = term_plain
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        assert!(!plain_dump.contains("\x1b]8;;"));
+        assert!(plain_urls.is_empty());
         assert!(state.last_areas.get().chat.is_some());
 
         let mut term_osc8 = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut osc8_urls = Vec::new();
         term_osc8
-            .draw(|f| draw_with_osc8(f, &state, &theme, true))
+            .draw(|f| {
+                osc8_urls = draw_with_osc8(f, &state, &theme, true);
+            })
             .unwrap();
-        let osc8_dump: String = term_osc8
+
+        // Buffer cells must remain pure single-width text (no raw ESC sequences in cells,
+        // preventing Buffer::diff width corruption like "h-ttps").
+        let buf_dump: String = term_osc8
             .backend()
             .buffer()
             .content()
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(osc8_dump.contains("\x1b]8;;https://rust-lang.org\x1b\\"));
+        assert!(!buf_dump.contains("\x1b]8;;"));
+        assert!(buf_dump.contains("https://rust-lang.org"));
+
+        assert_eq!(osc8_urls.len(), 1);
+        assert_eq!(osc8_urls[0].url, "https://rust-lang.org");
+
+        let mut overlay = Vec::new();
+        write_osc8_overlay(&mut overlay, &osc8_urls).unwrap();
+        let overlay_str = String::from_utf8(overlay).unwrap();
+        assert!(overlay_str
+            .contains("\x1b]8;;https://rust-lang.org\x1b\\https://rust-lang.org\x1b]8;;\x1b\\"));
     }
 
     #[test]

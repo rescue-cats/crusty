@@ -181,7 +181,14 @@ pub async fn run_interactive(
 
     loop {
         let osc8 = state.layout.hyperlinks;
-        terminal.draw(|frame| ui::draw_with_osc8(frame, &state, &theme, osc8))?;
+        let mut osc8_urls = Vec::new();
+        terminal.draw(|frame| {
+            osc8_urls = ui::draw_with_osc8(frame, &state, &theme, osc8);
+        })?;
+        if !osc8_urls.is_empty() {
+            let mut stdout = io::stdout();
+            let _ = ui::write_osc8_overlay(&mut stdout, &osc8_urls);
+        }
 
         if state.should_quit || state.should_detach {
             if let Some(ref c) = client {
