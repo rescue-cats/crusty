@@ -115,7 +115,7 @@ DOCKER_BUILDKIT=1 docker build --target integration -f sdk/python/Dockerfile sdk
 
 ## TUI Quick Reference
 
-- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/motd [server]`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/clear`, `/mouse [on|off]`, `/connect`, `/disconnect`, `/detach`, `/quit`
+- **Commands:** `/help`, `/join`, `/part`, `/msg`, `/notice`, `/query <nick> [msg]`, `/me`, `/nick`, `/names`, `/topic`, `/whois`, `/away`, `/motd [server]`, `/mode`, `/kick`, `/ban`, `/raw`, `/nickserv` (`/ns`), `/chanserv` (`/cs`), `/memoserv` (`/ms`), `/history [N]`, `/search <query>`, `/ignore [nick|mask]`, `/unignore <nick|mask>`, `/clear`, `/mouse [on|off]`, `/connect`, `/disconnect`, `/detach`, `/quit`
 - **Keys:** `Alt+Left`/`Alt+Right` (switch panes), `Up`/`Down` + `Enter` in nicklist (open DM) or server buffer (collapse/expand network), `Ctrl+N`/`Ctrl+P` (next/prev buffer), `Alt+A` (jump to next unread/mention), `Ctrl+X` then `Ctrl+Y` (close channel/DM), `Ctrl+L` (mark read), `PageUp`/`PageDown` (scroll & lazy-load history), `Tab`/`Shift+Tab` (cycle completions)
 
 ## Tests & Quality Gates

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Current `crusty-ipc` protocol version (`MAJOR.MINOR`).
-pub const PROTOCOL_VERSION: &str = "1.1";
+pub const PROTOCOL_VERSION: &str = "1.2";
 
 /// Returns `true` if `client_version` and `server_version` share the same MAJOR version.
 #[must_use]
@@ -62,6 +62,11 @@ pub mod methods {
     pub const NICK_CHANGE: &str = "nick.change";
     pub const NICK_WHOIS: &str = "nick.whois";
     pub const NICK_AWAY: &str = "nick.away";
+
+    // ignore.*
+    pub const IGNORE_ADD: &str = "ignore.add";
+    pub const IGNORE_REMOVE: &str = "ignore.remove";
+    pub const IGNORE_LIST: &str = "ignore.list";
 
     // Push event notification method
     pub const EVENT_PUSH: &str = "event";
@@ -491,6 +496,40 @@ pub struct NickAwayParams {
 // -----------------------------------------------------------------------------
 // Push Event Stream (`method: "event"`)
 // -----------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------
+// Ignore DTOs (crusty-ipc 1.2)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreAddParams {
+    pub network: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRemoveParams {
+    pub network: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreListParams {
+    #[serde(default)]
+    pub network: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRuleDto {
+    pub network: String,
+    pub pattern: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreListResult {
+    pub rules: Vec<IgnoreRuleDto>,
+}
 
 /// Envelope for every daemon -> client push event (`method: "event"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

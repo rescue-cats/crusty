@@ -28,7 +28,7 @@ fn install_terminal_panic_hook() {
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, MouseButton, MouseEvent, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -37,7 +37,8 @@ use crossterm::terminal::{
 use crusty_ipc::{
     methods, ChannelListParams, ChannelListResult, ChannelNamesParams, ChannelNamesResult,
     ChannelPartParams, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
-    HistoryMarkReadParams, HistorySearchResult, IpcEvent, MessageSendParams, NetworkListResult,
+    HistoryMarkReadParams, HistorySearchResult, IgnoreListParams, IgnoreListResult, IpcEvent,
+    MessageSendParams, NetworkListResult,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -51,7 +52,7 @@ use crate::commands::{complete_next, complete_prev, CommandOutcome, CommandRegis
 use crate::config::{TuiConfig, XdgTuiPaths};
 use crate::error::TuiError;
 use crate::notify::Notifier;
-use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
+use crate::state::{AppState, BufferId, BufferKind, FocusedPane, SearchModalState};
 use crate::theme::Theme;
 use crate::ui;
 
@@ -192,7 +193,15 @@ pub async fn run_interactive(
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(Event::Key(key_ev))) => {
-                        if let Some(action) = keymap.resolve(key_ev) {
+                        if state.search_modal.is_some() {
+                            handle_search_modal_key(
+                                key_ev,
+                                &mut state,
+                                client.as_ref(),
+                                Some(&history_tx),
+                            )
+                            .await;
+                        } else if let Some(action) = keymap.resolve(key_ev) {
                             if let Some(ref c) = client {
                                 handle_action_inner(action, &mut state, c, &registry, Some(&history_tx)).await;
                             } else {
@@ -805,18 +814,45 @@ async fn execute_input_line(
 ) {
     match registry.parse_input(line, state) {
         Ok(CommandOutcome::Rpc { method, params }) => {
-            if let Err(e) = client.call_raw(&method, params).await {
-                state.push_local_system_message(format!("Error: {e}"));
-            } else if method == methods::NETWORK_MOTD
-                && state
-                    .active_buffer
-                    .as_ref()
-                    .is_some_and(|id| !id.is_server())
-            {
-                state.set_transient_notice(
-                    "MOTD requested — see *server* buffer",
-                    TRANSIENT_NOTICE_TTL,
-                );
+            match client.call_raw(&method, params.clone()).await {
+                Err(e) => {
+                    state.push_local_system_message(format!("Error: {e}"));
+                }
+                Ok(resp) => {
+                    if method == methods::NETWORK_MOTD
+                        && state
+                            .active_buffer
+                            .as_ref()
+                            .is_some_and(|id| !id.is_server())
+                    {
+                        state.set_transient_notice(
+                            "MOTD requested — see *server* buffer",
+                            TRANSIENT_NOTICE_TTL,
+                        );
+                    } else if method == methods::IGNORE_ADD {
+                        let pat = params
+                            .get("pattern")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?");
+                        state.push_local_system_message(format!("Ignored '{pat}'."));
+                    } else if method == methods::IGNORE_REMOVE {
+                        let pat = params
+                            .get("pattern")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?");
+                        let removed = resp
+                            .get("removed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if removed {
+                            state.push_local_system_message(format!("Unignored '{pat}'."));
+                        } else {
+                            state.push_local_system_message(format!(
+                                "No ignore rule matching '{pat}'."
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(CommandOutcome::OpenQuery {
@@ -857,34 +893,58 @@ async fn execute_input_line(
             state.should_quit = true;
         }
         Ok(CommandOutcome::Search(params)) => {
+            let query = params.query.clone();
             match client
                 .call::<_, HistorySearchResult>(methods::HISTORY_SEARCH, &params)
                 .await
             {
                 Ok(res) => {
-                    if res.messages.is_empty() {
+                    state.search_modal = Some(SearchModalState {
+                        query,
+                        results: res.messages,
+                        selected: 0,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    state.search_modal = Some(SearchModalState {
+                        query,
+                        results: Vec::new(),
+                        selected: 0,
+                        error: Some(e.to_string()),
+                    });
+                }
+            }
+        }
+        Ok(CommandOutcome::IgnoreList { network }) => {
+            match client
+                .call::<_, IgnoreListResult>(
+                    methods::IGNORE_LIST,
+                    &IgnoreListParams {
+                        network: Some(network.clone()),
+                    },
+                )
+                .await
+            {
+                Ok(res) => {
+                    if res.rules.is_empty() {
                         state.push_local_system_message(format!(
-                            "Search '{}': no matches",
-                            params.query
+                            "No active ignore rules on {network}."
                         ));
                     } else {
+                        let list = res
+                            .rules
+                            .iter()
+                            .map(|r| r.pattern.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         state.push_local_system_message(format!(
-                            "Search '{}' ({} matches):",
-                            params.query,
-                            res.messages.len()
+                            "Ignore rules on {network} ({}): {list}",
+                            res.rules.len()
                         ));
-                        for m in res.messages {
-                            state.push_local_system_message(format!(
-                                "  {}/{} <{}> {}",
-                                m.network,
-                                m.target,
-                                m.sender_nick.as_deref().unwrap_or("*"),
-                                m.body
-                            ));
-                        }
                     }
                 }
-                Err(e) => state.push_local_system_message(format!("Search error: {e}")),
+                Err(e) => state.push_local_system_message(format!("Ignore list error: {e}")),
             }
         }
         Ok(CommandOutcome::LoadHistory(count)) => {
@@ -1310,6 +1370,50 @@ fn point_in_rect(col: u16, row: u16, rect: (u16, u16, u16, u16)) -> bool {
     col >= x && col < x.saturating_add(w) && row >= y && row < y.saturating_add(h)
 }
 
+async fn handle_search_modal_key(
+    key_ev: KeyEvent,
+    state: &mut AppState,
+    client: Option<&IpcClient>,
+    history_tx: Option<&HistoryTaskTx>,
+) {
+    match (key_ev.code, key_ev.modifiers) {
+        (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
+            state.search_modal = None;
+        }
+        (KeyCode::Up, _)
+        | (KeyCode::Char('k'), KeyModifiers::NONE)
+        | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+            if let Some(ref mut modal) = state.search_modal {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+        }
+        (KeyCode::Down, _)
+        | (KeyCode::Char('j'), KeyModifiers::NONE)
+        | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+            if let Some(ref mut modal) = state.search_modal {
+                if !modal.results.is_empty() {
+                    modal.selected = (modal.selected + 1).min(modal.results.len() - 1);
+                }
+            }
+        }
+        (KeyCode::Enter, _) => {
+            let chosen = state
+                .search_modal
+                .take()
+                .and_then(|m| m.results.into_iter().nth(m.selected));
+            if let Some(msg) = chosen {
+                state.ensure_buffer(&msg.network, &msg.target);
+                state.select_buffer(BufferId::new(&msg.network, &msg.target));
+                state.focused_pane = FocusedPane::Chat;
+                if let Some(c) = client {
+                    sync_active_buffer(c, state, history_tx).await;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn handle_mouse_event(
     mouse_ev: MouseEvent,
     state: &mut AppState,
@@ -1317,6 +1421,21 @@ async fn handle_mouse_event(
     registry: &CommandRegistry,
     history_tx: Option<&HistoryTaskTx>,
 ) {
+    if let Some(ref mut modal) = state.search_modal {
+        match mouse_ev.kind {
+            MouseEventKind::ScrollUp => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            MouseEventKind::ScrollDown => {
+                if !modal.results.is_empty() {
+                    modal.selected = (modal.selected + 1).min(modal.results.len() - 1);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     let areas = state.last_areas.get();
     let col = mouse_ev.column;
     let row = mouse_ev.row;

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use crusty_ipc::{
     methods, ChannelJoinParams, ChannelModeParams, ChannelPartParams, ChannelTopicParams,
-    HistorySearchParams, MessageActionParams, MessageNoticeParams, MessageRawParams,
-    MessageSendParams, NetworkConnectParams, NetworkDisconnectParams, NetworkMotdParams,
-    NickAwayParams, NickChangeParams, NickWhoisParams,
+    HistorySearchParams, IgnoreAddParams, IgnoreRemoveParams, MessageActionParams,
+    MessageNoticeParams, MessageRawParams, MessageSendParams, NetworkConnectParams,
+    NetworkDisconnectParams, NetworkMotdParams, NickAwayParams, NickChangeParams, NickWhoisParams,
 };
 use serde_json::Value;
 
@@ -30,8 +30,10 @@ pub enum CommandOutcome {
     Detach,
     /// Quit TUI (`/quit`; shuts down ephemeral `crustyd`).
     Quit,
-    /// Execute a history search and render results in the active buffer.
+    /// Execute a history search and open the interactive search modal.
     Search(HistorySearchParams),
+    /// List active ignore rules for a network (`/ignore`).
+    IgnoreList { network: String },
     /// Load older history messages for the active buffer (`/history [count]`).
     LoadHistory(Option<usize>),
     /// Show help for all commands or a single command (`/help [command]`).
@@ -137,7 +139,17 @@ impl CommandRegistry {
             (
                 "search",
                 "/search <query>",
-                "Full-text search message history",
+                "Full-text search message history (interactive modal)",
+            ),
+            (
+                "ignore",
+                "/ignore [nick|mask]",
+                "List ignore rules or ignore a nick/hostmask on the active network",
+            ),
+            (
+                "unignore",
+                "/unignore <nick|mask>",
+                "Remove an ignore pattern on the active network",
             ),
             ("clear", "/clear", "Clear active buffer scrollback"),
             (
@@ -582,6 +594,35 @@ impl CommandRegistry {
                 Ok(CommandOutcome::Help(topic))
             }
             "clear" => Ok(CommandOutcome::ClearBuffer),
+            "ignore" => {
+                let network = require_network(state)?;
+                let pattern = rest.split_whitespace().next().unwrap_or("").trim();
+                if pattern.is_empty() {
+                    Ok(CommandOutcome::IgnoreList { network })
+                } else {
+                    rpc(
+                        methods::IGNORE_ADD,
+                        IgnoreAddParams {
+                            network,
+                            pattern: pattern.to_string(),
+                        },
+                    )
+                }
+            }
+            "unignore" => {
+                let network = require_network(state)?;
+                let pattern = rest.split_whitespace().next().unwrap_or("").trim();
+                if pattern.is_empty() {
+                    return Err(TuiError::Command("usage: /unignore <nick|mask>".into()));
+                }
+                rpc(
+                    methods::IGNORE_REMOVE,
+                    IgnoreRemoveParams {
+                        network,
+                        pattern: pattern.to_string(),
+                    },
+                )
+            }
             "mouse" => {
                 let arg = rest.split_whitespace().next().map(str::to_ascii_lowercase);
                 match arg.as_deref() {

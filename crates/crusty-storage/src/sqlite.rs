@@ -10,17 +10,18 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::StorageError;
 use crate::traits::StorageBackend;
 use crate::types::{
-    HistoryCursor, MessageKind, NewMessage, ReadMarker, RetentionPolicy, SearchFilter, StoredId,
-    StoredMessage, TargetKind, TargetSummary,
+    HistoryCursor, IgnoreRule, MessageKind, NewMessage, ReadMarker, RetentionPolicy, SearchFilter,
+    StoredId, StoredMessage, TargetKind, TargetSummary,
 };
 
 /// Current forward-only SQLite schema version.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_indexes.sql")),
     (3, include_str!("../migrations/0003_unique_msgid.sql")),
+    (4, include_str!("../migrations/0004_ignores.sql")),
 ];
 
 const WORKER_CHANNEL_CAPACITY: usize = 1024;
@@ -61,6 +62,20 @@ enum WorkerCmd {
         policy: RetentionPolicy,
         now_ms: i64,
         reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    AddIgnore {
+        network: String,
+        pattern: String,
+        reply: oneshot::Sender<Result<IgnoreRule, StorageError>>,
+    },
+    RemoveIgnore {
+        network: String,
+        pattern: String,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    ListIgnores {
+        network: Option<String>,
+        reply: oneshot::Sender<Result<Vec<IgnoreRule>, StorageError>>,
     },
     SchemaVersion {
         reply: oneshot::Sender<Result<u32, StorageError>>,
@@ -288,6 +303,48 @@ impl StorageEngine {
             }
         }
     }
+
+    fn add_ignore(&mut self, network: &str, pattern: &str) -> Result<IgnoreRule, StorageError> {
+        let conn = self.get_or_open_network(network)?;
+        db_add_ignore(conn, network, pattern)
+    }
+
+    fn remove_ignore(&mut self, network: &str, pattern: &str) -> Result<bool, StorageError> {
+        let Some(conn) = self.get_existing_network(network)? else {
+            return Ok(false);
+        };
+        db_remove_ignore(conn, network, pattern)
+    }
+
+    fn list_ignores(&mut self, network: Option<&str>) -> Result<Vec<IgnoreRule>, StorageError> {
+        if let Some(net) = network {
+            let Some(conn) = self.get_existing_network(net)? else {
+                return Ok(Vec::new());
+            };
+            return db_list_ignores(conn, Some(net));
+        }
+        match self {
+            Self::Single(conn) => db_list_ignores(conn, None),
+            Self::PerNetwork { .. } => {
+                self.open_all_existing()?;
+                let Self::PerNetwork { conns, .. } = self else {
+                    unreachable!();
+                };
+                let mut combined = Vec::new();
+                for conn in conns.values() {
+                    combined.extend(db_list_ignores(conn, None)?);
+                }
+                combined.sort_by(|a, b| {
+                    a.network.cmp(&b.network).then_with(|| {
+                        a.pattern
+                            .to_ascii_lowercase()
+                            .cmp(&b.pattern.to_ascii_lowercase())
+                    })
+                });
+                Ok(combined)
+            }
+        }
+    }
 }
 
 /// Async handle to a SQLite + FTS5 storage worker (WAL mode, forward-only migrations).
@@ -386,6 +443,23 @@ impl SqliteStorage {
                             reply,
                         } => {
                             let _ = reply.send(engine.prune(&policy, now_ms));
+                        }
+                        WorkerCmd::AddIgnore {
+                            network,
+                            pattern,
+                            reply,
+                        } => {
+                            let _ = reply.send(engine.add_ignore(&network, &pattern));
+                        }
+                        WorkerCmd::RemoveIgnore {
+                            network,
+                            pattern,
+                            reply,
+                        } => {
+                            let _ = reply.send(engine.remove_ignore(&network, &pattern));
+                        }
+                        WorkerCmd::ListIgnores { network, reply } => {
+                            let _ = reply.send(engine.list_ignores(network.as_deref()));
                         }
                         WorkerCmd::SchemaVersion { reply } => {
                             let _ = reply.send(engine.schema_version());
@@ -519,6 +593,44 @@ impl StorageBackend for SqliteStorage {
             .send(WorkerCmd::Prune {
                 policy: *policy,
                 now_ms,
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn add_ignore(&self, network: &str, pattern: &str) -> Result<IgnoreRule, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::AddIgnore {
+                network: network.to_string(),
+                pattern: pattern.to_string(),
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn remove_ignore(&self, network: &str, pattern: &str) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::RemoveIgnore {
+                network: network.to_string(),
+                pattern: pattern.to_string(),
+                reply,
+            })
+            .await
+            .map_err(|_| StorageError::WorkerClosed)?;
+        rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    async fn list_ignores(&self, network: Option<&str>) -> Result<Vec<IgnoreRule>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WorkerCmd::ListIgnores {
+                network: network.map(ToString::to_string),
                 reply,
             })
             .await
@@ -965,6 +1077,96 @@ fn db_search_messages(
             Ok(run_fts_query(conn, &escaped, filter, limit)?)
         }
     }
+}
+
+fn db_add_ignore(
+    conn: &mut Connection,
+    network: &str,
+    pattern: &str,
+) -> Result<IgnoreRule, StorageError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "ignore pattern cannot be empty".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    let now_ms = now_utc_ms();
+    let net_id = upsert_network(&tx, network, now_ms)?;
+    tx.execute(
+        "INSERT INTO ignores(network_id, pattern, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(network_id, pattern) DO UPDATE SET created_at = excluded.created_at",
+        params![net_id, trimmed, now_ms],
+    )?;
+    tx.commit()?;
+    Ok(IgnoreRule {
+        network: network.to_string(),
+        pattern: trimmed.to_string(),
+        created_at_ms: now_ms,
+    })
+}
+
+fn db_remove_ignore(
+    conn: &mut Connection,
+    network: &str,
+    pattern: &str,
+) -> Result<bool, StorageError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let rows = conn.execute(
+        "DELETE FROM ignores
+         WHERE network_id = (SELECT id FROM networks WHERE name = ?1)
+           AND pattern = ?2 COLLATE NOCASE",
+        params![network, trimmed],
+    )?;
+    Ok(rows > 0)
+}
+
+fn db_list_ignores(
+    conn: &Connection,
+    network: Option<&str>,
+) -> Result<Vec<IgnoreRule>, StorageError> {
+    let mut out = Vec::new();
+    if let Some(net) = network {
+        let mut stmt = conn.prepare(
+            "SELECT n.name, i.pattern, i.created_at
+             FROM ignores i
+             JOIN networks n ON n.id = i.network_id
+             WHERE n.name = ?1
+             ORDER BY LOWER(i.pattern) ASC",
+        )?;
+        let rows = stmt.query_map(params![net], |r| {
+            Ok(IgnoreRule {
+                network: r.get(0)?,
+                pattern: r.get(1)?,
+                created_at_ms: r.get(2)?,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT n.name, i.pattern, i.created_at
+             FROM ignores i
+             JOIN networks n ON n.id = i.network_id
+             ORDER BY n.name ASC, LOWER(i.pattern) ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(IgnoreRule {
+                network: r.get(0)?,
+                pattern: r.get(1)?,
+                created_at_ms: r.get(2)?,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
 }
 
 fn db_get_read_marker(
@@ -1460,5 +1662,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hist2.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ignores_add_list_remove_and_case_insensitive_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStorage::open_dir(dir.path()).unwrap();
+
+        db.add_ignore("libera", "SpamBot").await.unwrap();
+        db.add_ignore("libera", "spambot").await.unwrap(); // case-insensitive upsert
+        db.add_ignore("libera", "*!*@evil.example").await.unwrap();
+        db.add_ignore("oftc", "troll*").await.unwrap();
+
+        let libera_rules = db.list_ignores(Some("libera")).await.unwrap();
+        assert_eq!(libera_rules.len(), 2);
+
+        let all_rules = db.list_ignores(None).await.unwrap();
+        assert_eq!(all_rules.len(), 3);
+
+        assert!(db.remove_ignore("libera", "SPAMBOT").await.unwrap());
+        assert!(!db.remove_ignore("libera", "nonexistent").await.unwrap());
+        assert_eq!(db.list_ignores(Some("libera")).await.unwrap().len(), 1);
     }
 }

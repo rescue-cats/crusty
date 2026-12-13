@@ -1368,6 +1368,12 @@ async fn handle_core_event(
                     (target.clone(), TargetKind::Query)
                 };
 
+            let ignored = !is_echo
+                && storage
+                    .is_ignored(net_name, sender_nick.as_deref(), sender_mask.as_deref())
+                    .await;
+            let effective_highlight = is_highlight && !ignored;
+
             storage.enqueue(NewMessage {
                 network: net_name.to_string(),
                 target: target_display.to_ascii_lowercase(),
@@ -1381,23 +1387,25 @@ async fn handle_core_event(
                 account: account.clone(),
                 body: clean_text.clone(),
                 tags: tags.0.clone(),
-                is_highlight,
+                is_highlight: effective_highlight,
             });
 
-            event_bus.publish(IpcEvent::MessageReceived {
-                network: net_name.to_string(),
-                target: target_display,
-                sender: sender_nick,
-                sender_mask,
-                account,
-                kind: kind_str,
-                text: clean_text,
-                msgid,
-                server_time,
-                tags: tags.0,
-                is_highlight,
-                is_echo,
-            });
+            if !ignored {
+                event_bus.publish(IpcEvent::MessageReceived {
+                    network: net_name.to_string(),
+                    target: target_display,
+                    sender: sender_nick,
+                    sender_mask,
+                    account,
+                    kind: kind_str,
+                    text: clean_text,
+                    msgid,
+                    server_time,
+                    tags: tags.0,
+                    is_highlight: effective_highlight,
+                    is_echo,
+                });
+            }
         }
         CoreEvent::CtcpReceived {
             tags,
@@ -1435,6 +1443,12 @@ async fn handle_core_event(
                     (target.clone(), TargetKind::Query)
                 };
 
+            let ignored = !is_echo
+                && storage
+                    .is_ignored(net_name, sender_nick.as_deref(), sender_mask.as_deref())
+                    .await;
+            let effective_highlight = is_highlight && !ignored;
+
             storage.enqueue(NewMessage {
                 network: net_name.to_string(),
                 target: target_display.to_ascii_lowercase(),
@@ -1448,23 +1462,25 @@ async fn handle_core_event(
                 account: account.clone(),
                 body: act.clone(),
                 tags: tags.0.clone(),
-                is_highlight,
+                is_highlight: effective_highlight,
             });
 
-            event_bus.publish(IpcEvent::MessageReceived {
-                network: net_name.to_string(),
-                target: target_display,
-                sender: sender_nick,
-                sender_mask,
-                account,
-                kind: "action".into(),
-                text: act,
-                msgid,
-                server_time,
-                tags: tags.0,
-                is_highlight,
-                is_echo,
-            });
+            if !ignored {
+                event_bus.publish(IpcEvent::MessageReceived {
+                    network: net_name.to_string(),
+                    target: target_display,
+                    sender: sender_nick,
+                    sender_mask,
+                    account,
+                    kind: "action".into(),
+                    text: act,
+                    msgid,
+                    server_time,
+                    tags: tags.0,
+                    is_highlight: effective_highlight,
+                    is_echo,
+                });
+            }
         }
         CoreEvent::ReadMarkerUpdated { target, timestamp } => {
             let ts_ms = timestamp

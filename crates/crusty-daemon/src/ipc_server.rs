@@ -9,6 +9,7 @@ use crusty_ipc::{
     ChannelNamesResult, ChannelPartParams, ChannelTopicParams, DaemonReloadResult,
     DaemonStatusResult, EventEnvelope, HistoryFetchParams, HistoryFetchResult,
     HistoryMarkReadParams, HistoryMessageDto, HistorySearchParams, HistorySearchResult,
+    IgnoreAddParams, IgnoreListParams, IgnoreListResult, IgnoreRemoveParams, IgnoreRuleDto,
     IpcConnection, IpcEvent, MessageActionParams, MessageCtcpParams, MessageNoticeParams,
     MessageRawParams, MessageSendParams, MessageSendResult, NetworkAddParams, NetworkConnectParams,
     NetworkDisconnectParams, NetworkListResult, NetworkMotdParams, NetworkRemoveParams,
@@ -102,7 +103,8 @@ impl SessionPolicy {
                 | methods::MESSAGE_ACTION
                 | methods::MESSAGE_CTCP
                 | methods::NICK_WHOIS
-                | methods::NICK_AWAY => true,
+                | methods::NICK_AWAY
+                | methods::IGNORE_LIST => true,
                 methods::HISTORY_FETCH | methods::HISTORY_SEARCH | methods::HISTORY_MARK_READ => {
                     self.allow_history
                 }
@@ -116,7 +118,8 @@ impl SessionPolicy {
                 | methods::SESSION_DETACH
                 | methods::NETWORK_LIST
                 | methods::CHANNEL_LIST
-                | methods::CHANNEL_NAMES => true,
+                | methods::CHANNEL_NAMES
+                | methods::IGNORE_LIST => true,
                 methods::HISTORY_FETCH | methods::HISTORY_SEARCH => self.allow_history,
                 _ => false,
             },
@@ -958,6 +961,59 @@ async fn dispatch_rpc_inner(
                 .await
                 .map_err(|e| e.to_rpc_error())?;
             Ok(json!({"ok": true}))
+        }
+
+        // ---------------------------------------------------------------------
+        // ignore.*
+        // ---------------------------------------------------------------------
+        methods::IGNORE_ADD => {
+            let p: IgnoreAddParams = parse_params(req.params)?;
+            policy.check_network(&p.network)?;
+            let rule = ctx
+                .storage
+                .add_ignore(&p.network, &p.pattern)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            to_json(&IgnoreRuleDto {
+                network: rule.network,
+                pattern: rule.pattern,
+                created_at_ms: rule.created_at_ms,
+            })
+        }
+        methods::IGNORE_REMOVE => {
+            let p: IgnoreRemoveParams = parse_params(req.params)?;
+            policy.check_network(&p.network)?;
+            let removed = ctx
+                .storage
+                .remove_ignore(&p.network, &p.pattern)
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            Ok(json!({ "removed": removed }))
+        }
+        methods::IGNORE_LIST => {
+            let p: IgnoreListParams = if req.params.is_null() {
+                IgnoreListParams::default()
+            } else {
+                parse_params(req.params)?
+            };
+            if let Some(ref net) = p.network {
+                policy.check_network(net)?;
+            }
+            let rows = ctx
+                .storage
+                .list_ignores(p.network.as_deref())
+                .await
+                .map_err(|e| e.to_rpc_error())?;
+            let rules = rows
+                .into_iter()
+                .filter(|r| policy.allows_network(&r.network))
+                .map(|r| IgnoreRuleDto {
+                    network: r.network,
+                    pattern: r.pattern,
+                    created_at_ms: r.created_at_ms,
+                })
+                .collect();
+            to_json(&IgnoreListResult { rules })
         }
 
         other => Err(RpcError::method_not_found(other)),
