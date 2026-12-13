@@ -68,7 +68,9 @@ PATH="$PWD/dist:$PATH" ./dist/crusty
 
 ## Remote Always-On `crustyd` (TLS 1.3 Bouncer Mode)
 
-Run `crustyd` 24/7 on a VPS/server/NAS so your laptop can sleep without dropping IRC connections.
+Run `crustyd` 24/7 on a VPS/server/NAS so your laptop can sleep without dropping IRC connections — `crusty` automatically reconnects and catches up on missed messages on wake.
+
+See **[docs/deploy.md](docs/deploy.md)** for full cert/pin generation, `systemd` ([contrib/systemd/crustyd.service](contrib/systemd/crustyd.service)), and Docker Compose ([contrib/docker/docker-compose.yml](contrib/docker/docker-compose.yml)) setup.
 
 **Server (`daemon.toml`):**
 ```toml
