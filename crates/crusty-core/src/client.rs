@@ -8,8 +8,12 @@ use crate::error::{CoreError, ProtocolError, TransportError};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const QUIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTBOUND_PROBE_STALE_THRESHOLD: Duration = Duration::from_secs(15);
+const WALL_CLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const SUSPEND_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
 use crate::queue::{FloodConfig, Priority, QueuePoll, SendQueue};
-use crate::reconnect::{KeepaliveAction, KeepaliveConfig, KeepaliveWatchdog, ReconnectPolicy};
+use crate::reconnect::{
+    KeepaliveAction, KeepaliveConfig, KeepaliveWatchdog, ReconnectPolicy, SuspendDetector,
+};
 use crate::state::{CoreEvent, IdentityConfig, NetworkState};
 use crate::transport::{connect, BoxedStream, IrcFrameReader, IrcFrameWriter, TransportConfig};
 use crate::wire::Message;
@@ -90,17 +94,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
         }
 
         let mut last_wall_activity = SystemTime::now();
+        let mut suspend_detector = SuspendDetector::new(SUSPEND_JUMP_THRESHOLD, last_wall_activity);
+        let mut wall_check_interval = tokio::time::interval(WALL_CLOCK_CHECK_INTERVAL);
+        wall_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        wall_check_interval.tick().await;
 
         loop {
             // Detect OS suspend/resume jumps where monotonic `Instant` froze while wall clock advanced.
-            if let Ok(wall_elapsed) = SystemTime::now().duration_since(last_wall_activity) {
-                if wall_elapsed >= self.keepalive.idle_timeout() {
-                    if let KeepaliveAction::SendPing(token) =
-                        self.keepalive.force_ping(Instant::now())
-                    {
-                        self.queue
-                            .push(Message::new("PING", vec![token]), Priority::Control);
-                    }
+            let wall_now = SystemTime::now();
+            let suspend_jumped = suspend_detector.check(wall_now);
+            let wall_idle_exceeded = wall_now
+                .duration_since(last_wall_activity)
+                .is_ok_and(|elapsed| elapsed >= self.keepalive.idle_timeout());
+            if suspend_jumped || wall_idle_exceeded {
+                if let KeepaliveAction::SendPing(token) = self.keepalive.force_ping(Instant::now())
+                {
+                    self.queue
+                        .push(Message::new("PING", vec![token]), Priority::Control);
                 }
             }
 
@@ -194,6 +204,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcSession<S> {
                         std::future::pending::<()>().await;
                     }
                 } => {}
+                _ = wall_check_interval.tick() => {
+                    // Loop top re-evaluates `suspend_detector` and `last_wall_activity`
+                    // so OS suspend/resume is detected within WALL_CLOCK_CHECK_INTERVAL.
+                }
                 _ = tokio::time::sleep_until(keepalive_deadline) => {
                     match self.keepalive.poll(Instant::now()) {
                         KeepaliveAction::None => {}

@@ -1,9 +1,13 @@
 use std::io;
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 const TRANSIENT_NOTICE_TTL: Duration = Duration::from_secs(3);
 const IPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const IPC_PING_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WALL_CLOCK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const SUSPEND_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 fn install_terminal_panic_hook() {
@@ -36,27 +40,88 @@ use tokio::sync::mpsc;
 use crate::action::{Action, Keymap};
 use crate::client::IpcClient;
 use crate::commands::{complete_next, complete_prev, CommandOutcome, CommandRegistry};
-use crate::config::TuiConfig;
+use crate::config::{TuiConfig, XdgTuiPaths};
 use crate::error::TuiError;
 use crate::state::{AppState, BufferId, BufferKind, FocusedPane};
 use crate::theme::Theme;
 use crate::ui;
 
+/// Parameters needed to automatically reconnect the TUI to `crustyd` after an IPC drop.
+#[derive(Debug, Clone)]
+pub struct ReconnectContext {
+    pub xdg: XdgTuiPaths,
+    pub endpoint_override: Option<String>,
+    pub persist: bool,
+    pub client_name: String,
+}
+
+/// Exponential backoff state for automatic TUI -> `crustyd` IPC reconnection.
+#[derive(Debug, Clone)]
+pub struct IpcReconnectBackoff {
+    attempt: u32,
+    base: Duration,
+    max: Duration,
+}
+
+impl Default for IpcReconnectBackoff {
+    fn default() -> Self {
+        Self {
+            attempt: 0,
+            base: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+        }
+    }
+}
+
+impl IpcReconnectBackoff {
+    /// Returns the next reconnect delay (`1s, 2s, 4s, 8s, 16s, 30s, ...`) and increments attempt.
+    pub fn next_delay(&mut self) -> Duration {
+        let shift = self.attempt.min(5);
+        let secs = self
+            .base
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(self.max.as_secs());
+        self.attempt = self.attempt.saturating_add(1);
+        Duration::from_secs(secs)
+    }
+
+    #[must_use]
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+enum HistoryFetchMode {
+    Older,
+    Catchup,
+}
+
 struct HistoryFetchOutcome {
     buffer_id: BufferId,
     limit: usize,
     verbose: bool,
+    mode: HistoryFetchMode,
     result: Result<HistoryFetchResult, TuiError>,
 }
 
 type HistoryTaskTx = mpsc::UnboundedSender<HistoryFetchOutcome>;
 
 /// Runs the interactive `ratatui` + `crossterm` TUI loop against a connected [`IpcClient`].
+///
+/// When `reconnect` is `Some(...)`, IPC disconnects or failed keepalive pings (e.g. after
+/// laptop suspend/resume or Wi-Fi drops) keep the TUI open, reconnect with exponential
+/// backoff, and resync missed messages automatically.
 pub async fn run_interactive(
     client: IpcClient,
-    mut event_rx: mpsc::Receiver<EventEnvelope>,
+    event_rx: mpsc::Receiver<EventEnvelope>,
     config: TuiConfig,
     utc_offset: time::UtcOffset,
+    reconnect: Option<ReconnectContext>,
 ) -> Result<(), TuiError> {
     let theme = Theme::from_config(&config.theme);
     let keymap = Keymap::from_config(&config.keybindings);
@@ -67,6 +132,11 @@ pub async fn run_interactive(
     let (history_tx, mut history_rx) = mpsc::unbounded_channel::<HistoryFetchOutcome>();
 
     bootstrap_state(&client, &mut state, Some(&history_tx)).await;
+
+    let mut client = Some(client);
+    let mut event_rx = Some(event_rx);
+    let mut backoff = IpcReconnectBackoff::default();
+    let mut reconnect_deadline: Option<Instant> = None;
 
     // Install terminal restore guard & panic hook
     install_terminal_panic_hook();
@@ -85,11 +155,22 @@ pub async fn run_interactive(
     // Skip the immediate first tick at t=0.
     ipc_ping_interval.tick().await;
 
+    let mut wall_check_interval = tokio::time::interval(WALL_CLOCK_CHECK_INTERVAL);
+    wall_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    wall_check_interval.tick().await;
+    let mut last_wall_tick = SystemTime::now();
+
     loop {
         terminal.draw(|frame| ui::draw(frame, &state, &theme))?;
 
         if state.should_quit || state.should_detach {
-            let _ = client.call_raw(methods::SESSION_DETACH, json!({})).await;
+            if let Some(ref c) = client {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    c.call_raw(methods::SESSION_DETACH, json!({})),
+                )
+                .await;
+            }
             break;
         }
 
@@ -98,7 +179,11 @@ pub async fn run_interactive(
                 match maybe_term {
                     Some(Ok(Event::Key(key_ev))) => {
                         if let Some(action) = keymap.resolve(key_ev) {
-                            handle_action_inner(action, &mut state, &client, &registry, Some(&history_tx)).await;
+                            if let Some(ref c) = client {
+                                handle_action_inner(action, &mut state, c, &registry, Some(&history_tx)).await;
+                            } else {
+                                handle_offline_action(action, &mut state);
+                            }
                         }
                     }
                     Some(Ok(Event::Paste(pasted))) => {
@@ -119,24 +204,41 @@ pub async fn run_interactive(
                     _ => {}
                 }
             }
-            maybe_ipc = event_rx.recv() => {
+            maybe_ipc = async {
+                match event_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<EventEnvelope>>().await,
+                }
+            } => {
                 match maybe_ipc {
                     Some(env) => {
                         let lagged = matches!(env.event, IpcEvent::StreamLagged { .. });
                         state.apply_event(env);
-                        if lagged {
-                            bootstrap_state(&client, &mut state, Some(&history_tx)).await;
-                        } else if active_buffer_needs_history(&state) {
-                            sync_active_buffer(&client, &mut state, Some(&history_tx)).await;
+                        if let Some(ref c) = client {
+                            if lagged {
+                                resync_after_reconnect_inner(c, &mut state, Some(&history_tx)).await;
+                            } else if active_buffer_needs_history(&state) {
+                                sync_active_buffer(c, &mut state, Some(&history_tx)).await;
+                            }
                         }
                     }
                     None => {
-                        return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
-                            std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                "disconnected from crustyd",
-                            ),
-                        )));
+                        if reconnect.is_none() {
+                            return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "disconnected from crustyd",
+                                ),
+                            )));
+                        }
+                        client = None;
+                        event_rx = None;
+                        let delay = backoff.next_delay();
+                        reconnect_deadline = Some(Instant::now() + delay);
+                        state.set_persistent_notice(format!(
+                            "Disconnected from crustyd; reconnecting in {}s...",
+                            delay.as_secs()
+                        ));
                     }
                 }
             }
@@ -145,8 +247,137 @@ pub async fn run_interactive(
                     apply_history_outcome(&mut state, outcome);
                 }
             }
-            _ = ipc_ping_interval.tick() => {
-                client.call_raw(methods::SESSION_PING, json!({})).await?;
+            _ = wall_check_interval.tick() => {
+                let wall_now = SystemTime::now();
+                let jumped = wall_now
+                    .duration_since(last_wall_tick)
+                    .is_ok_and(|elapsed| elapsed >= SUSPEND_JUMP_THRESHOLD);
+                last_wall_tick = wall_now;
+
+                if jumped {
+                    if let Some(ref c) = client {
+                        let ping_ok = matches!(
+                            tokio::time::timeout(
+                                IPC_PING_TIMEOUT,
+                                c.call_raw(methods::SESSION_PING, json!({})),
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        );
+                        if !ping_ok {
+                            if reconnect.is_none() {
+                                return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "crustyd IPC keepalive timed out after resume",
+                                    ),
+                                )));
+                            }
+                            client = None;
+                            event_rx = None;
+                            let delay = backoff.next_delay();
+                            reconnect_deadline = Some(Instant::now() + delay);
+                            state.set_persistent_notice(format!(
+                                "Connection to crustyd lost after resume; reconnecting in {}s...",
+                                delay.as_secs()
+                            ));
+                        }
+                    } else if reconnect.is_some() {
+                        // Already disconnected before suspend: retry immediately on resume.
+                        reconnect_deadline = Some(Instant::now());
+                    }
+                }
+            }
+            _ = ipc_ping_interval.tick(), if client.is_some() => {
+                if let Some(ref c) = client {
+                    let ping_res = tokio::time::timeout(
+                        IPC_PING_TIMEOUT,
+                        c.call_raw(methods::SESSION_PING, json!({})),
+                    )
+                    .await;
+                    let failed = !matches!(ping_res, Ok(Ok(_)));
+                    if failed {
+                        if reconnect.is_none() {
+                            return Err(TuiError::Ipc(crusty_ipc::IpcError::Io(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "crustyd IPC keepalive failed",
+                                ),
+                            )));
+                        }
+                        client = None;
+                        event_rx = None;
+                        let delay = backoff.next_delay();
+                        reconnect_deadline = Some(Instant::now() + delay);
+                        state.set_persistent_notice(format!(
+                            "Lost connection to crustyd; reconnecting in {}s...",
+                            delay.as_secs()
+                        ));
+                    }
+                }
+            }
+            _ = async {
+                match reconnect_deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                reconnect_deadline = None;
+                if let Some(ref rc) = reconnect {
+                    let attempt = backoff.attempt().max(1);
+                    state.set_persistent_notice(format!(
+                        "Reconnecting to crustyd (attempt {attempt})..."
+                    ));
+                    let _ = terminal.draw(|frame| ui::draw(frame, &state, &theme));
+
+                    let connect_res = tokio::time::timeout(
+                        IPC_RECONNECT_TIMEOUT,
+                        IpcClient::connect_or_spawn(
+                            &config,
+                            &rc.xdg,
+                            rc.endpoint_override.as_deref(),
+                            rc.persist,
+                            &rc.client_name,
+                        ),
+                    )
+                    .await;
+
+                    match connect_res {
+                        Ok(Ok((new_client, _hello, new_event_rx))) => {
+                            backoff.reset();
+                            resync_after_reconnect_inner(
+                                &new_client,
+                                &mut state,
+                                Some(&history_tx),
+                            )
+                            .await;
+                            client = Some(new_client);
+                            event_rx = Some(new_event_rx);
+                            state.set_transient_notice(
+                                "Reconnected to crustyd",
+                                TRANSIENT_NOTICE_TTL,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            let delay = backoff.next_delay();
+                            reconnect_deadline = Some(Instant::now() + delay);
+                            state.set_persistent_notice(format!(
+                                "Reconnect failed ({e}); retrying in {}s...",
+                                delay.as_secs()
+                            ));
+                        }
+                        Err(_) => {
+                            let delay = backoff.next_delay();
+                            reconnect_deadline = Some(Instant::now() + delay);
+                            state.set_persistent_notice(format!(
+                                "Reconnect timed out; retrying in {}s...",
+                                delay.as_secs()
+                            ));
+                        }
+                    }
+                }
             }
             _ = async {
                 match state.status_notice_expires_at {
@@ -156,12 +387,113 @@ pub async fn run_interactive(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                state.clear_expired_notice(std::time::Instant::now());
+                state.clear_expired_notice(Instant::now());
             }
         }
     }
 
     Ok(())
+}
+
+/// Handles local UI actions while disconnected from `crustyd` so navigation and quitting
+/// remain responsive during automatic reconnection.
+fn handle_offline_action(action: Action, state: &mut AppState) {
+    match action {
+        Action::NextBuffer => state.next_buffer(),
+        Action::PrevBuffer => state.prev_buffer(),
+        Action::NextUnread => {
+            if !state.next_unread_buffer() {
+                state.set_transient_notice("No unread buffers", TRANSIENT_NOTICE_TTL);
+            }
+        }
+        Action::ToggleCollapseNetwork => state.toggle_collapse_active_network(),
+        Action::FocusLeft => state.focus_left(),
+        Action::FocusRight => state.focus_right(),
+        Action::FocusChat => state.focused_pane = FocusedPane::Chat,
+        Action::ToggleBufferTree => {
+            state.layout.show_buffer_tree = !state.layout.show_buffer_tree;
+            state.normalize_focus();
+        }
+        Action::ToggleNicklist => {
+            state.layout.show_nicklist = !state.layout.show_nicklist;
+            state.normalize_focus();
+        }
+        Action::ScrollUp(n) => {
+            if let Some(buf) = state.current_buffer_mut() {
+                let max_scroll = buf.last_max_scroll.get();
+                let next_offset = buf.scroll_offset.saturating_add(n);
+                buf.scroll_offset = if max_scroll > 0 {
+                    next_offset.min(max_scroll)
+                } else {
+                    next_offset
+                };
+            }
+        }
+        Action::ScrollDown(n) => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.scroll_offset = buf.scroll_offset.saturating_sub(n);
+            }
+        }
+        Action::ScrollToBottom => {
+            if let Some(buf) = state.current_buffer_mut() {
+                buf.scroll_offset = 0;
+            }
+        }
+        Action::InsertChar(c) => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.insert_char(c);
+        }
+        Action::InsertNewline => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.insert_char('\n');
+        }
+        Action::Backspace => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.backspace();
+        }
+        Action::Delete => {
+            state.focused_pane = FocusedPane::Chat;
+            state.input.delete();
+        }
+        Action::CursorLeft => state.input.move_left(),
+        Action::CursorRight => state.input.move_right(),
+        Action::CursorHome => state.input.move_home(),
+        Action::CursorEnd => state.input.move_end(),
+        Action::KillToEnd => state.input.kill_to_end(),
+        Action::DeleteWordBack => state.input.delete_word_back(),
+        Action::HistoryPrev => match state.focused_pane {
+            FocusedPane::Nicklist => state.nicklist_up(),
+            FocusedPane::BufferTree => state.prev_buffer(),
+            FocusedPane::Chat => state.input.history_prev(),
+        },
+        Action::HistoryNext => match state.focused_pane {
+            FocusedPane::Nicklist => state.nicklist_down(),
+            FocusedPane::BufferTree => state.next_buffer(),
+            FocusedPane::Chat => state.input.history_next(),
+        },
+        Action::Detach => state.should_detach = true,
+        Action::Quit => state.should_quit = true,
+        Action::SubmitInput => {
+            if let Some(line) = state.input.take_submit() {
+                let trimmed = line.trim();
+                if trimmed == "/quit" {
+                    state.should_quit = true;
+                } else if trimmed == "/detach" {
+                    state.should_detach = true;
+                } else {
+                    state.push_local_system_message(
+                        "Disconnected from crustyd; waiting to reconnect...",
+                    );
+                }
+            }
+        }
+        _ => {
+            state.set_transient_notice(
+                "Disconnected from crustyd; reconnecting...",
+                TRANSIENT_NOTICE_TTL,
+            );
+        }
+    }
 }
 
 /// Applies a single [`Action`] to [`AppState`] and dispatches any required IPC calls.
@@ -561,6 +893,59 @@ async fn bootstrap_state(
     sync_active_buffer(client, state, history_tx).await;
 }
 
+/// Refreshes daemon network/channel state after an IPC reconnect or stream lag, and fetches
+/// missed messages (`after_id` / `after_ts_ms`) for all open non-server buffers.
+pub async fn resync_after_reconnect(client: &IpcClient, state: &mut AppState) {
+    resync_after_reconnect_inner(client, state, None).await;
+}
+
+async fn resync_after_reconnect_inner(
+    client: &IpcClient,
+    state: &mut AppState,
+    history_tx: Option<&HistoryTaskTx>,
+) {
+    bootstrap_state(client, state, history_tx).await;
+
+    let limit = state.layout.history_page_size.max(1);
+    let catchup_targets: Vec<(BufferId, Option<i64>, Option<i64>)> = state
+        .buffers
+        .iter()
+        .filter(|(id, buf)| !id.is_server() && buf.history_loaded && !buf.loading_history)
+        .map(|(id, buf)| {
+            let after_id = buf.messages.iter().rev().find_map(|m| m.id);
+            let after_ts_ms = if after_id.is_none() {
+                buf.messages.last().map(|m| m.ts_ms)
+            } else {
+                None
+            };
+            (id.clone(), after_id, after_ts_ms)
+        })
+        .collect();
+
+    for (id, after_id, after_ts_ms) in catchup_targets {
+        let params = HistoryFetchParams {
+            network: id.network.clone(),
+            target: id.target.clone(),
+            before_id: None,
+            after_id,
+            before_ts_ms: None,
+            after_ts_ms,
+            limit,
+        };
+        dispatch_history_fetch(
+            client,
+            state,
+            id,
+            params,
+            limit,
+            false,
+            HistoryFetchMode::Catchup,
+            history_tx,
+        )
+        .await;
+    }
+}
+
 fn active_buffer_needs_history(state: &AppState) -> bool {
     let Some(id) = state.active_buffer.as_ref() else {
         return false;
@@ -621,7 +1006,17 @@ async fn sync_active_buffer(
             after_ts_ms: None,
             limit,
         };
-        dispatch_history_fetch(client, state, id, params, limit, false, history_tx).await;
+        dispatch_history_fetch(
+            client,
+            state,
+            id,
+            params,
+            limit,
+            false,
+            HistoryFetchMode::Older,
+            history_tx,
+        )
+        .await;
     }
 
     mark_active_read(client, state).await;
@@ -683,9 +1078,20 @@ async fn load_older_history(
         after_ts_ms: None,
         limit,
     };
-    dispatch_history_fetch(client, state, id, params, limit, verbose, history_tx).await;
+    dispatch_history_fetch(
+        client,
+        state,
+        id,
+        params,
+        limit,
+        verbose,
+        HistoryFetchMode::Older,
+        history_tx,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_history_fetch(
     client: &IpcClient,
     state: &mut AppState,
@@ -693,6 +1099,7 @@ async fn dispatch_history_fetch(
     params: HistoryFetchParams,
     limit: usize,
     verbose: bool,
+    mode: HistoryFetchMode,
     history_tx: Option<&HistoryTaskTx>,
 ) {
     if let Some(tx) = history_tx {
@@ -706,6 +1113,7 @@ async fn dispatch_history_fetch(
                 buffer_id,
                 limit,
                 verbose,
+                mode,
                 result,
             });
         });
@@ -719,6 +1127,7 @@ async fn dispatch_history_fetch(
                 buffer_id,
                 limit,
                 verbose,
+                mode,
                 result,
             },
         );
@@ -730,8 +1139,16 @@ fn apply_history_outcome(state: &mut AppState, outcome: HistoryFetchOutcome) {
         Ok(hist) => {
             let fetched = hist.messages.len();
             let exhausted = fetched < outcome.limit;
+            let is_active = state.active_buffer.as_ref() == Some(&outcome.buffer_id);
             if let Some(buf) = state.buffers.get_mut(&outcome.buffer_id) {
-                buf.prepend_history(hist.messages, outcome.limit);
+                match outcome.mode {
+                    HistoryFetchMode::Older => {
+                        buf.prepend_history(hist.messages, outcome.limit);
+                    }
+                    HistoryFetchMode::Catchup => {
+                        buf.merge_catchup_history(hist.messages, is_active);
+                    }
+                }
             }
             if outcome.verbose {
                 if fetched == 0 {
@@ -797,5 +1214,42 @@ impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LayoutConfig;
+
+    #[test]
+    fn ipc_reconnect_backoff_grows_caps_and_resets() {
+        let mut bo = IpcReconnectBackoff::default();
+        assert_eq!(bo.next_delay(), Duration::from_secs(1));
+        assert_eq!(bo.next_delay(), Duration::from_secs(2));
+        assert_eq!(bo.next_delay(), Duration::from_secs(4));
+        assert_eq!(bo.next_delay(), Duration::from_secs(8));
+        assert_eq!(bo.next_delay(), Duration::from_secs(16));
+        assert_eq!(bo.next_delay(), Duration::from_secs(30));
+        assert_eq!(bo.next_delay(), Duration::from_secs(30));
+        assert_eq!(bo.attempt(), 7);
+
+        bo.reset();
+        assert_eq!(bo.attempt(), 0);
+        assert_eq!(bo.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn offline_actions_allow_navigation_and_quit_while_disconnected() {
+        let mut state = AppState::new(LayoutConfig::default());
+        state.ensure_buffer("libera", "#rust");
+        state.ensure_buffer("libera", "#linux");
+        state.select_buffer(BufferId::new("libera", "#rust"));
+
+        handle_offline_action(Action::NextBuffer, &mut state);
+        assert_ne!(state.active_buffer, Some(BufferId::new("libera", "#rust")));
+
+        handle_offline_action(Action::Quit, &mut state);
+        assert!(state.should_quit);
     }
 }
